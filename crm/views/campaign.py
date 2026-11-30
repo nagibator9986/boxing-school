@@ -1,10 +1,12 @@
 """Возврат клиентов: список из разбора старых переписок, проверка, черновики, итоги.
 
 Путь контакта: человек отмечает исход (кто уже занимается, кто был на пробном и не
-купил, кто не дошёл) → бот пишет черновик первого сообщения → человек правит и
-одобряет → бот отправляет по одному, в часы рассылки, и дальше ведёт разговор сам →
-статус по переписке (ответил, записался, купил, стоп) или по отметке человека.
-Отправляет воркер бота (``app/workers/tasks_campaign.py``); здесь — решения человека.
+купил, кто не дошёл) → первое сообщение: пишет администратор сама с номера бота (кнопка
+«WhatsApp ↗» с черновиком) или бот, одобренное, по очереди → ответ клиента ведёт бот →
+молчит — одно напоминание, затем касания через месяц, три и полгода. Туда же, в касания,
+бот сам приводит тех, кто не ответил на его дожим (владелец, 26.11.2026). Статус — по
+переписке (ответил, записался, купил, стоп) или по отметке человека. Пишет воркер бота
+(``app/workers/tasks_campaign.py``); здесь — решения человека.
 """
 
 from __future__ import annotations
@@ -17,7 +19,13 @@ from zoneinfo import ZoneInfo
 
 from flask import Blueprint, abort, flash, redirect, render_template, request, url_for
 
-from app.campaign.contacts import CampaignOutcome, CampaignResult, CampaignStatus
+from app.campaign.contacts import (
+    MANUAL_STARTABLE,
+    CampaignOutcome,
+    CampaignResult,
+    CampaignStatus,
+    next_touch_at,
+)
 from app.kb.models import CampaignPolicy
 from app.logging_conf import get_logger
 from crm.app import config, login_required, snapshot
@@ -29,31 +37,53 @@ bp = Blueprint("campaign", __name__, url_prefix="/campaign")
 
 _log = get_logger(__name__)
 
-#: Вкладки списка: название и статусы, которые в ней видны.
-TABS: Final[dict[str, tuple[str, tuple[str, ...]]]] = {
-    "check": ("Проверить исход", (CampaignStatus.NEEDS_CHECK.value,)),
-    "drafts": ("Черновики", (CampaignStatus.READY.value, CampaignStatus.DRAFT.value)),
-    "approved": ("Одобрены", (CampaignStatus.APPROVED.value,)),
-    "sent": (
-        "Отправлены",
-        (
-            CampaignStatus.SENT.value,
-            CampaignStatus.REPLIED.value,
-            CampaignStatus.BOOKED.value,
-            CampaignStatus.BOUGHT.value,
-            CampaignStatus.NO_ANSWER.value,
-            CampaignStatus.DECLINED.value,
-            CampaignStatus.UNDELIVERED.value,
+#: Единый список (владелец, 27.11.2026: «здесь оставь одну вкладку»): группы по порядку —
+#: ключ (он же якорь на странице), заголовок, статусы. Первое сообщение пишет администратор
+#: сама, поэтому отдельные вкладки проверки, черновиков и одобрения больше не нужны.
+GROUPS: Final[tuple[tuple[str, str, tuple[str, ...]], ...]] = (
+    (
+        "write",
+        "Написать",
+        tuple(
+            status.value
+            for status in (
+                CampaignStatus.NEEDS_CHECK,
+                CampaignStatus.READY,
+                CampaignStatus.DRAFT,
+                CampaignStatus.APPROVED,
+                CampaignStatus.UNDELIVERED,
+            )
         ),
     ),
-    "closed": ("Не пишем", (CampaignStatus.EXCLUDED.value, CampaignStatus.OPTED_OUT.value)),
+    (
+        "waiting",
+        "Ждём ответа",
+        tuple(status.value for status in (CampaignStatus.SENT, CampaignStatus.WINBACK, CampaignStatus.NO_ANSWER)),
+    ),
+    (
+        "answered",
+        "Ответили",
+        tuple(
+            status.value
+            for status in (CampaignStatus.REPLIED, CampaignStatus.BOOKED, CampaignStatus.BOUGHT, CampaignStatus.DECLINED)
+        ),
+    ),
+    ("closed", "Не пишем", (CampaignStatus.EXCLUDED.value, CampaignStatus.OPTED_OUT.value)),
+)
+
+#: Кому кнопка «WhatsApp ↗» предлагает написать первым: там сообщение администратора с
+#: номера бота начинает круг, и дальше разговор ведёт бот (``app.campaign.manual``).
+STARTABLE: Final[frozenset[str]] = frozenset(status.value for status in MANUAL_STARTABLE)
+
+#: Кто начал круг — подпись в списке и карточке.
+STARTED_TITLES: Final[dict[str, str]] = {
+    "bot": "первое сообщение — бот",
+    "manager": "первое сообщение — администратор",
+    "nudges": "не ответил на дожим бота",
 }
 
 #: WhatsApp Web: чат с номером открывается сразу, текст стоит в поле ввода — остаётся Enter.
 WHATSAPP_WEB: Final[str] = "https://web.whatsapp.com/send"
-
-#: Прежнее имя вкладки «Можно писать» — ссылки и закладки на него ведут в черновики.
-_TAB_ALIASES: Final[dict[str, str]] = {"ready": "drafts"}
 
 SEGMENT_TITLES: Final[dict[str, str]] = {
     "faded": "Интерес затих до записи",
@@ -71,6 +101,7 @@ SEGMENT_TITLES: Final[dict[str, str]] = {
     "not_client": "Не клиент",
     "unclear": "Не хватает контекста (голосовые)",
     "unknown": "Этап не распознан",
+    "after_nudges": "Не ответил на дожим бота",
 }
 
 STATUS_TITLES: Final[dict[str, str]] = {
@@ -87,6 +118,7 @@ STATUS_TITLES: Final[dict[str, str]] = {
     "opted_out": "Стоп",
     "undelivered": "Не доставлено",
     "excluded": "Не пишем",
+    "winback": "Ждёт касания",
 }
 
 #: Цвет метки статуса: хорошо, ждём, плохо.
@@ -143,58 +175,98 @@ def _now() -> datetime:
 @bp.route("/")
 @login_required
 def index() -> Any:
-    """Список с вкладками, фильтром по сегменту и пультом рассылки."""
+    """Один список: кому написать, кто молчит, кто ответил, кому не пишем.
+
+    У каждого, кому пора написать, — готовый текст и ссылка на WhatsApp Web, где он уже
+    стоит в поле: администратор правит и отправляет с номера бота, дальше ведёт бот.
+    """
     store = _store()
-    raw_tab = text(request.args, "tab")
-    tab = choice({"tab": _TAB_ALIASES.get(raw_tab, raw_tab)}, "tab", TABS, default="check")
     segment = text(request.args, "segment")
-    statuses = TABS[tab][1]
     funnel = store.funnel(since=_day_start())
-    counts = funnel.statuses
-    contacts = store.contacts(statuses=statuses, segment=segment, queue_order=tab == "approved")
+    every = tuple(status for _, _, statuses in GROUPS for status in statuses)
+    contacts = store.contacts(statuses=every, segment=segment, limit=5000)
+    days = _winback_days()
+    touches = {c.id: _touch_plan(c, days) for c in contacts if c.status == CampaignStatus.WINBACK.value}
+    kb = _kb_or_none()
+    far = datetime.max.replace(tzinfo=UTC)
+    groups = []
+    for key, title, statuses in GROUPS:
+        members = [c for c in contacts if c.status in statuses]
+        if key == "waiting":
+            # Сверху — кому бот напишет раньше: касание по сроку, «ждём» по времени сообщения.
+            members.sort(key=lambda c: (touches[c.id]["next_at"] or far) if c.id in touches else far)
+        groups.append({"key": key, "title": title, "contacts": members})
     return render_template(
         "campaign.html",
         ready=store.ready,
-        tab=tab,
-        tabs={key: (title, sum(counts.get(status, 0) for status in keys)) for key, (title, keys) in TABS.items()},
+        groups=groups,
+        prefill={c.id: _prefill(c, kb) for c in contacts if c.status in GROUPS[0][2]},
         total=funnel.total,
-        counts=counts,
         funnel=funnel,
+        to_write=sum(funnel.statuses.get(status, 0) for status in GROUPS[0][2]),
         pult=_pult(),
         segment=segment,
-        segments=store.segment_counts(statuses=statuses),
-        contacts=contacts,
-        queue=_queue_numbers(contacts) if tab == "approved" else {},
+        segments=store.segment_counts(statuses=every),
         whatsapp_web=WHATSAPP_WEB,
-        opener=_chat_opener(),
+        startable=STARTABLE,
+        started_titles=STARTED_TITLES,
+        touches=touches,
         segment_titles=SEGMENT_TITLES,
         status_titles=STATUS_TITLES,
         status_tones=STATUS_TONES,
         outcome_titles=OUTCOME_TITLES,
-        result_titles=RESULT_TITLES,
-        max_chars=MAX_MESSAGE_CHARS,
         sheets=IMPORTABLE_SHEETS,
-        drafts_to_rewrite=len(store.drafts_to_rewrite()) if tab == "drafts" else 0,
     )
 
 
-def _queue_numbers(contacts: list[ContactRow]) -> dict[str, int]:
-    """Номер одобренного в очереди рассылки; «не раньше» будущей даты в очередь не встаёт."""
-    now = _now()
-    waiting = [c for c in contacts if c.not_before is None or c.not_before <= now]
-    return {c.id: number for number, c in enumerate(waiting, start=1)}
-
-
-def _chat_opener() -> str:
-    """Чем открыть чат с номера бота: первое из ``policies.campaign.chat_openers``.
-
-    Такое сообщение бот не принимает за ответ администратора (``pipeline._is_chat_opener``).
-    """
+def _kb_or_none() -> Any:
     try:
-        openers = snapshot().policies.campaign.chat_openers
-    except Exception:  # noqa: BLE001 - база знаний не читается: берём список по умолчанию
-        openers = CampaignPolicy().chat_openers
-    return next((item.strip() for item in openers if item.strip()), "")
+        return snapshot()
+    except Exception:  # noqa: BLE001 - без базы знаний текстов-заготовок нет, список всё равно нужен
+        return None
+
+
+def _prefill(contact: ContactRow, kb: Any) -> str:
+    """Текст, который встанет в поле WhatsApp Web: одобренный, черновик бота, иначе шаблон.
+
+    Шаблон — первое сообщение сегмента из базы знаний (``campaign.first_*``) с обращением
+    по имени, если оно надёжно; его правит владелец в «Готовых фразах», а администратор —
+    прямо в WhatsApp перед отправкой.
+    """
+    ready = (contact.approved_text or contact.draft_text or "").strip()
+    if ready or kb is None:
+        return ready
+    from app.campaign.contacts import CampaignSegment
+    from app.campaign.messages import address_name, compose, template_body
+    from app.types import Language
+
+    try:
+        segment = CampaignSegment(contact.segment)
+    except ValueError:
+        segment = CampaignSegment.UNKNOWN
+    try:
+        body = template_body(kb, segment, Language.RU)
+        if body is None:
+            return ""
+        return compose(kb, body, name=address_name(contact.parent_name), lang=Language.RU) or ""
+    except Exception:  # noqa: BLE001 - заготовка — удобство, без неё ссылка просто откроет чат
+        return ""
+
+
+def _winback_days() -> list[float]:
+    """Сроки касаний из базы знаний; не читается — по умолчанию, как у бота."""
+    try:
+        return list(snapshot().policies.campaign.winback_days)
+    except Exception:  # noqa: BLE001 - страница не падает из-за базы знаний
+        return list(CampaignPolicy().winback_days)
+
+
+def _touch_plan(contact: ContactRow, days: list[float]) -> dict[str, Any]:
+    """Касания контакта: сколько ушло из скольких и когда следующее (по часам школы)."""
+    since = contact.winback_since
+    step = int(contact.winback_step or 0)
+    upcoming = next_touch_at(since, step, days)
+    return {"done": step, "total": len(days), "next_at": upcoming, "due": upcoming is not None and upcoming <= _now()}
 
 
 def _pult() -> dict[str, Any]:
@@ -207,7 +279,7 @@ def _pult() -> dict[str, Any]:
     if not runtime.bot_enabled:
         problems.append(
             "Бот выключен («Бот отвечает клиентам» в настройках): ответы клиентов вести некому, "
-            "поэтому рассылка не идёт."
+            "поэтому ни рассылка, ни напоминания с касаниями не идут."
         )
     if runtime.campaign_daily_limit <= 0:
         problems.append("Сообщений в день — 0: рассылка ничего не отправит.")
@@ -216,13 +288,28 @@ def _pult() -> dict[str, Any]:
             "В базе знаний нет текстов возврата (группа campaign в «Системных фразах»): черновики не пишутся."
         )
     problems.extend(_model_problems())
+    due = _touches_due()
+    if due and runtime.bot_enabled and not runtime.winback_enabled:
+        problems.append(
+            f"Касаний, которым пора уйти: {due}. Они ждут — «Бот сам ведёт возврат» выключен."
+        )
     return {
         "enabled": runtime.campaign_enabled,
+        "winback_enabled": runtime.winback_enabled,
         "bot_enabled": runtime.bot_enabled,
         "limit": runtime.campaign_daily_limit,
         "hours": f"{start // 60:02d}:{start % 60:02d}–{end // 60:02d}:{end % 60:02d}",
+        "touches_due": due,
         "problems": problems,
     }
+
+
+def _touches_due() -> int:
+    """Скольким касание уже пора — по срокам из базы знаний."""
+    days = _winback_days()
+    now = _now()
+    contacts = _store().contacts(statuses=(CampaignStatus.WINBACK.value,), limit=5000)
+    return sum(1 for c in contacts if (at := next_touch_at(c.winback_since, c.winback_step, days)) is not None and at <= now)
 
 
 def _model_problems() -> list[str]:
@@ -258,16 +345,27 @@ def _templates_ready() -> bool:
 @bp.route("/switch", methods=["POST"])
 @login_required
 def switch() -> Any:
-    """Включить или выключить рассылку — та же настройка, что в «Настройках бота»."""
+    """Включить или выключить рассылку или «бот сам ведёт возврат» — те же настройки, что
+    в «Настройках бота»."""
     from app.admin.admin_store import AdminStore
 
     turn_on = text(request.form, "state") == "on"
+    winback = text(request.form, "which") == "winback"
     store = AdminStore(config().admin_db)
     try:
-        store.set("campaign_enabled", "on" if turn_on else "off")
+        store.set("winback_enabled" if winback else "campaign_enabled", "on" if turn_on else "off")
         bot_on = store.get("bot_enabled") in ("on", "true", "1")
     finally:
         store.close()
+    if winback:
+        if turn_on and not bot_on:
+            flash("Включено, но бот выключен — напоминания и касания не пойдут, пока его не включат в настройках.", "error")
+        elif turn_on:
+            flash("Бот сам ведёт «Возврат клиентов»: напоминание и касания уйдут по сроку, по одному, в часы рассылки.", "ok")
+        else:
+            flash("Бот больше не пишет сам никому из списка: ни напоминаний, ни касаний. Ответы клиентам ведёт как обычно.", "ok")
+        _log.info("winback_switched", enabled=turn_on)
+        return redirect(url_for("campaign.index", tab=text(request.form, "tab") or "check"))
     if turn_on and not bot_on:
         flash("Рассылка включена, но бот выключен — сообщения не пойдут, пока его не включат в настройках.", "error")
     elif turn_on:
@@ -413,9 +511,16 @@ def show(contact_id: str) -> Any:
     contact = _store().contact(contact_id)
     if contact is None:
         abort(404)
+    days = _winback_days()
     return render_template(
         "campaign_contact.html",
         contact=contact,
+        touch=_touch_plan(contact, days) if contact.status == CampaignStatus.WINBACK.value else None,
+        prefill=_prefill(contact, _kb_or_none()) if contact.status in GROUPS[0][2] else "",
+        winback_days=days,
+        startable=STARTABLE,
+        started_titles=STARTED_TITLES,
+        whatsapp_web=WHATSAPP_WEB,
         tab=_tab_of(contact.status),
         segment_titles=SEGMENT_TITLES,
         status_titles=STATUS_TITLES,
@@ -523,6 +628,22 @@ def outcome(contact_id: str) -> Any:
     return back
 
 
+@bp.route("/<contact_id>/stop", methods=["POST"])
+@login_required
+def stop(contact_id: str) -> Any:
+    """«Больше не писать»: ни напоминаний, ни касаний этому клиенту."""
+    try:
+        stopped = _store().stop(contact_id, now=_now())
+    except StoreBusy:
+        flash(BUSY, "error")
+        return _back(contact_id)
+    if stopped:
+        flash("Больше не пишем: ни напоминаний, ни касаний. Если клиент напишет сам — бот ответит.", "ok")
+    else:
+        flash("Остановить нечего: бот этому клиенту сам и так не пишет.", "error")
+    return _back(contact_id)
+
+
 @bp.route("/<contact_id>/restore", methods=["POST"])
 @login_required
 def restore(contact_id: str) -> Any:
@@ -540,8 +661,8 @@ def restore(contact_id: str) -> Any:
 
 
 def _tab_of(status: str) -> str:
-    """Вкладка, где виден контакт в этом статусе."""
-    return next((key for key, (_, statuses) in TABS.items() if status in statuses), "check")
+    """Группа единого списка, где виден контакт в этом статусе (якорь на странице)."""
+    return next((key for key, _, statuses in GROUPS if status in statuses), "write")
 
 
 def _day_start() -> datetime:
@@ -574,10 +695,7 @@ def _flash_result(done: str, contact: ContactRow, *, expected: str) -> None:
 def _back(contact_id: str) -> Any:
     """Назад туда, откуда нажали: в карточку или в ту же вкладку списка."""
     if text(request.form, "back") == "list":
-        return redirect(
-            url_for("campaign.index", tab=text(request.form, "tab") or "check",
-                    segment=text(request.form, "segment") or None)
-        )
+        return redirect(url_for("campaign.index", segment=text(request.form, "segment") or None))
     return redirect(url_for("campaign.show", contact_id=contact_id))
 
 

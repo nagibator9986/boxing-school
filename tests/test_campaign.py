@@ -277,6 +277,15 @@ def _bot_conversation(cfg: CrmConfig, conv_id: str, chat_id: str, *, last_inboun
             )
 
 
+def _section(page: str, key: str) -> str:
+    """Часть единого списка «Возврата клиентов» от заголовка группы до следующего."""
+    start = page.index(f'id="{key}"')
+    rest = page[start + 1:]
+    following = [rest.index(f'id="{other}"') for other in ("write", "waiting", "answered", "closed")
+                 if f'id="{other}"' in rest]
+    return page[start:start + 1 + min(following)] if following else page[start:]
+
+
 def test_upload_sorts_the_list_into_tabs(client, sandbox: CrmConfig) -> None:  # noqa: F811
     page = _upload(client, [
         _row("77015550101", "Интерес затих до записи", check="Нет", parent="Петрова Анна"),
@@ -288,9 +297,11 @@ def test_upload_sorts_the_list_into_tabs(client, sandbox: CrmConfig) -> None:  #
     assert _status(sandbox, "77015550101")[0] == "ready"
     assert _status(sandbox, "77015550102")[0] == "needs_check"
     assert _status(sandbox, "77015550103")[0] == "excluded"
-    check_tab = client.get("/campaign/?tab=check").get_data(as_text=True)
-    assert "+7 701 555 01 02" in check_tab and "Петрова Анна" not in check_tab
-    assert "Петрова Анна" in client.get("/campaign/?tab=ready").get_data(as_text=True)
+    # Одна вкладка (владелец, 27.11.2026): кому писать — сверху, «не пишем» — внизу.
+    listing = client.get("/campaign/").get_data(as_text=True)
+    write = _section(listing, "write")
+    assert "+7 701 555 01 02" in write and "Петрова Анна" in write
+    assert "+7 701 555 01 03" in _section(listing, "closed") and "+7 701 555 01 03" not in write
     assert "Возврат клиентов" in client.get("/").get_data(as_text=True)
 
 
@@ -562,8 +573,8 @@ def _draft(client, cfg: CrmConfig, chat_id: str, text: str = "Здравству
 
 def test_a_draft_is_edited_and_approved(client, sandbox: CrmConfig) -> None:  # noqa: F811
     contact = _draft(client, sandbox, "77015550801")
-    page = client.get("/campaign/?tab=drafts").get_data(as_text=True)
-    assert "Подобрать зал рядом с домом?" in page and "написан по итогу переписки" in page
+    page = client.get("/campaign/").get_data(as_text=True)
+    assert "Подобрать зал рядом с домом?" in page and "черновик бота по прошлой переписке" in page
 
     page = client.post(f"/campaign/{contact}/message", data={"action": "approve", "text": "Здравствуйте! Свой текст?"},
                        follow_redirects=True).get_data(as_text=True)
@@ -572,7 +583,7 @@ def test_a_draft_is_edited_and_approved(client, sandbox: CrmConfig) -> None:  # 
     assert _get(sandbox, "77015550801", "status", "approved_text", "draft_source") == (
         "approved", "Здравствуйте! Свой текст?", "edited",
     )
-    assert "Свой текст?" in client.get("/campaign/?tab=approved").get_data(as_text=True)
+    assert "Свой текст?" in client.get("/campaign/").get_data(as_text=True)
     client.post(f"/campaign/{contact}/message", data={"action": "unapprove"})
     assert _get(sandbox, "77015550801", "status", "approved_text") == ("draft", None)
 
@@ -605,7 +616,7 @@ def test_redraft_and_a_new_outcome_drop_the_old_text(client, sandbox: CrmConfig)
     contact = _draft(client, sandbox, "77015550831")
     client.post(f"/campaign/{contact}/message", data={"action": "redraft"})
     assert _get(sandbox, "77015550831", "status", "draft_text") == ("ready", None)
-    assert "черновик пишется" in client.get("/campaign/?tab=drafts").get_data(as_text=True)
+    assert "черновик пишется" in client.get("/campaign/").get_data(as_text=True)
 
     _set(sandbox, "77015550831", status="draft", draft_text="Старый текст?")
     client.post(f"/campaign/{contact}/outcome", data={"outcome": "came"})
@@ -617,7 +628,6 @@ def test_template_drafts_are_rewritten_on_request(client, sandbox: CrmConfig) ->
     _draft(client, sandbox, "77015550842")
     _set(sandbox, "77015550841", draft_source="template")
 
-    assert "Переписать моделью шаблонные (1)" in client.get("/campaign/?tab=drafts").get_data(as_text=True)
     client.post("/campaign/redraft-templates")
 
     assert _get(sandbox, "77015550841", "status")[0] == "ready"
@@ -638,8 +648,8 @@ def test_results_after_sending_and_the_funnel(client, sandbox: CrmConfig) -> Non
     contact = _draft(client, sandbox, "77015550861")
     now = datetime.now(tz=UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
     _set(sandbox, "77015550861", status="replied", approved_text="Текст?", sent_at=now, replied_at=now)
-    page = client.get("/campaign/?tab=sent").get_data(as_text=True)
-    assert "Ответил" in page and "Текст?" in page
+    page = client.get("/campaign/").get_data(as_text=True)
+    assert "Ответил" in _section(page, "answered") and "Текст?" in page
 
     client.post(f"/campaign/{contact}/result", data={"result": "bought", "note": "оплатили в зале"})
 
@@ -734,7 +744,7 @@ def test_an_undelivered_contact_shows_what_wazzup_answered(client, sandbox: CrmC
         )
 
     assert "Ответ Wazzup: postmessageerror: Wazzup 400: postMessageError: chat busy" in client.get(
-        "/campaign/?tab=sent").get_data(as_text=True)
+        "/campaign/").get_data(as_text=True)
     assert "chat busy" in client.get(f"/campaign/{contact}").get_data(as_text=True)
 
 
@@ -743,7 +753,6 @@ def test_all_drafts_but_the_edited_ones_are_rewritten_on_request(client, sandbox
     _draft(client, sandbox, "77015550894")
     _set(sandbox, "77015550894", draft_source="edited")
 
-    assert "Переписать все черновики (1)" in client.get("/campaign/?tab=drafts").get_data(as_text=True)
     client.post("/campaign/redraft-all")
 
     assert _get(sandbox, "77015550893", "status", "draft_text") == ("ready", None)
@@ -771,7 +780,7 @@ def test_the_unclear_sheet_goes_to_a_human_check(client, sandbox: CrmConfig) -> 
     assert "Лист «Проверить контекст»: новых 1" in page
     assert _status(sandbox, "77015550895")[:2] == ("needs_check", "unclear")
     assert _status(sandbox, "77015550896") is None  # лист «Потенциальные» не загружался
-    check = client.get("/campaign/?tab=check").get_data(as_text=True)
+    check = _section(client.get("/campaign/").get_data(as_text=True), "write")
     assert "Не хватает контекста (голосовые)" in check and "посмотрите чат" in check
     assert "нет листа «Отказы»" in parse_workbook(io.BytesIO(book), sheet="Отказы").errors[0]
 
@@ -787,8 +796,8 @@ def test_undelivered_contacts_are_sent_again_on_request(client, sandbox: CrmConf
         _set(sandbox, chat_id, status="undelivered", approved_text="Текст?", sent_at=stamp)
     _set(sandbox, "77015550899", status="sent", approved_text="Текст?", sent_at=stamp)
 
-    page = client.get("/campaign/?tab=sent").get_data(as_text=True)
-    assert "Отправить снова всем недоставленным (2)" in page and page.count(">Отправить снова<") == 2
+    # Недоставленные — в «Написать»: проще написать самой; «отправить снова» бот умеет из карточки.
+    assert "бот не смог доставить" in _section(client.get("/campaign/").get_data(as_text=True), "write")
 
     client.post("/campaign/retry", data={"contact_id": first})
     assert _get(sandbox, "77015550897", "status", "send_attempt", "sent_at") == ("approved", 2, None)
@@ -806,35 +815,30 @@ def test_undelivered_contacts_are_sent_again_on_request(client, sandbox: CrmConf
 
 
 def test_contacts_to_write_open_straight_into_whatsapp_web(client, sandbox: CrmConfig) -> None:  # noqa: F811
-    """Кнопка «WhatsApp ↗» — у тех, кому рассылка напишет: открыть чат точкой с номера бота."""
-    for chat_id in ("77015550881", "77015550882", "77015550883", "77015550884", "77015550885"):
+    """«WhatsApp Web ↗» у каждого, кому писать: чат на номере бота, текст уже в поле.
+
+    Владелец 26–27.11.2026: «менеджер сама напишет каждому стартовое сообщение… рядом сделай
+    ссылку на веб-версию, чтобы автоматически подставилось сообщение». Текст — одобренный,
+    иначе черновик бота, иначе заготовка сегмента из базы знаний с обращением по имени.
+    """
+    from urllib.parse import quote
+
+    for chat_id in ("77015550881", "77015550882", "77015550883", "77015550884"):
         _draft(client, sandbox, chat_id)
-    tomorrow = (datetime.now(tz=UTC) + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S.%f")
     _set(sandbox, "77015550881", status="approved", approved_text="Текст?", approved_at="2026-11-03 06:10:00.000000")
-    _set(sandbox, "77015550882", status="approved", approved_text="Текст?", approved_at="2026-11-03 06:05:00.000000")
-    # Одобрен раньше всех, но «не раньше завтра» — в сегодняшнюю очередь не встаёт.
-    _set(sandbox, "77015550885", status="approved", approved_text="Текст?", approved_at="2026-11-03 06:00:00.000000",
-         not_before=tomorrow)
     _set(sandbox, "77015550883", status="undelivered", approved_text="Текст?", sent_at="2026-11-02 06:00:00.000000")
+    _set(sandbox, "77015550884", status="needs_check", draft_text=None, draft_source=None, parent_name="Петрова Анна")
+    encoded = quote("Текст?", safe="")
 
-    approved = client.get("/campaign/?tab=approved").get_data(as_text=True)
-    link = 'href="https://web.whatsapp.com/send?phone=77015550882&amp;text=."'
-    assert link in approved and 'target="whatsapp-web"' in approved
-    # Сверху — кому рассылка напишет первым, как в воркере: по времени одобрения.
-    order = [approved.index(f"phone={chat_id}") for chat_id in ("77015550885", "77015550882", "77015550881")]
-    assert order == sorted(order)
-    assert (approved.index("phone=77015550882") < approved.index("№ 1 в очереди")
-            < approved.index("phone=77015550881") < approved.index("№ 2 в очереди"))
-    assert "№ 3 в очереди" not in approved
-    assert "под номером бота" in approved
+    page = client.get("/campaign/").get_data(as_text=True)
+    write = page[page.index('id="write"'):]
 
-    sent = client.get("/campaign/?tab=sent").get_data(as_text=True)
-    assert "send?phone=77015550883&amp;text=." in sent
-    # Черновику ещё рано: точка без сообщения следом — просто «.» от незнакомого номера.
-    drafts = client.get("/campaign/?tab=drafts").get_data(as_text=True)
-    assert "web.whatsapp.com" not in drafts
-
-    # Чем открывать чат — из базы знаний, тот же список, что читает бот.
-    policies = sandbox.bot_db.parent / "kb" / "policies.yaml"
-    policies.write_text(policies.read_text().replace('chat_openers: [".", "..", "...", "…"]', 'chat_openers: ["+"]'))
-    assert "send?phone=77015550883&amp;text=%2B" in client.get("/campaign/?tab=sent").get_data(as_text=True)
+    assert f'href="https://web.whatsapp.com/send?phone=77015550881&amp;text={encoded}"' in write
+    assert f"send?phone=77015550883&amp;text={encoded}" in write
+    assert "send?phone=77015550882&amp;text=" + quote("Здравствуйте! Подобрать зал рядом с домом?", safe="") in write
+    # Без черновика — заготовка сегмента: приветствие по имени и текст «интерес затих».
+    template = "Здравствуйте, Анна! Это школа бокса и кикбоксинга AINAZAROV TOP TEAM."
+    assert "send?phone=77015550884&amp;text=" + quote(template, safe="") in write
+    assert 'target="whatsapp-web"' in write and "Скопировать текст" in write and 'data-copy="Текст?"' in write
+    # Вкладок больше нет — одна страница.
+    assert "?tab=" not in page

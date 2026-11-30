@@ -52,6 +52,40 @@
       {% endif %}
     </div>
 
+    {% if nudge %}
+    <div class="card">
+      <h2>Дожим</h2>
+      {% if nudge.blocked %}
+        <p class="mini">Бот этому клиенту первым не пишет: клиент попросил не писать или дожим выключили здесь.</p>
+        <form method="post" action="{{ url_for('clients.nudges_on', conv_id=client.id) }}">
+          <button class="btn" type="submit">Снова дожимать</button>
+          <div class="mini">Цепочка начнётся, когда клиент напишет снова. Если он сам просил не писать, бот увидит это в переписке и не напишет.</div>
+        </form>
+      {% else %}
+        {% if nudge.pending %}
+          <table><tbody>
+          {% for task in nudge.pending %}
+            <tr><td>{{ nudge_labels.get(task.kind, task.kind) }}</td><td class="num">{{ task.at | dt }}</td></tr>
+          {% endfor %}
+          </tbody></table>
+        {% else %}
+          <p class="mini">Напоминаний впереди нет: клиент записан, ответил на последний шаг или цепочка ещё не началась.</p>
+        {% endif %}
+        {% if nudge.sent %}
+          <p class="mini">Уже ушло: {% for task in nudge.sent %}{{ nudge_labels.get(task.kind, task.kind) }} ({{ task.at | dt }}){% if not loop.last %}, {% endif %}{% endfor %}.</p>
+        {% endif %}
+        {% if winback %}
+          <p class="mini">В <a href="{{ url_for('campaign.show', contact_id=winback.contact.id) }}">«Возврате клиентов»</a>:
+            {{ winback.status }}{% if winback.next_at %}, следующее касание — {{ winback.next_at | dt('%d.%m.%Y') }}{% endif %}.</p>
+        {% endif %}
+        <form method="post" action="{{ url_for('clients.nudges_off', conv_id=client.id) }}">
+          <button class="btn" type="submit">Не дожимать</button>
+          <div class="mini">Например, клиент отказался по телефону. Бот перестанет писать ему первым, а на его вопросы будет отвечать как обычно.</div>
+        </form>
+      {% endif %}
+    </div>
+    {% endif %}
+
     <div class="card">
       <h2>Карточка</h2>
       <table>

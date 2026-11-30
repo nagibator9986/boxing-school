@@ -184,6 +184,47 @@ def _canonical_uuid(value: str) -> str | None:
         return None
 
 
+#: Сколько дней после последнего шага дожима ответ клиента ещё засчитывается шагу.
+NUDGE_REPLY_DAYS: Final[int] = 7
+
+
+@dataclass(slots=True)
+class NudgeStepStats:
+    """Один шаг дожима за период."""
+
+    kind: str
+    sent: int = 0
+    replied: int = 0
+    booked: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class NudgeStats:
+    """Дожим за период: клиенты в цепочке, записавшиеся и разбивка по шагам."""
+
+    days: int
+    clients: int
+    booked_clients: int
+    steps: dict[str, NudgeStepStats]
+
+
+@dataclass(frozen=True, slots=True)
+class NudgeTask:
+    """Шаг дожима одного клиента: вид и время по часам школы."""
+
+    kind: str
+    at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class NudgePlan:
+    """Дожим одного клиента."""
+
+    blocked: bool
+    pending: list[NudgeTask]
+    sent: list[NudgeTask]
+
+
 class BotData:
     """Доступ к базе диалогов. Экземпляр создаётся на запрос — соединение дешёвое."""
 
@@ -667,6 +708,162 @@ class BotData:
                 ).rowcount
         except sqlite3.Error as exc:
             _log.error("crm_close_failed", error=str(exc), conversation_id=conv_id)
+            return False
+        return bool(changed)
+
+    # ----------------------------------------------------------------- дожим
+    def nudge_stats(self, *, days: int = 30) -> NudgeStats:
+        """Как работает дожим: по каждому шагу — сколько ушло, ответили, записались.
+
+        «Ответил» — клиент написал после этого шага и до следующего (или в течение
+        :data:`NUDGE_REPLY_DAYS` дней, если шаг последний). «Записался» — заявка дошла
+        до записи на пробное после этого шага и до следующего: запись засчитывается
+        последнему напоминанию перед ней, а не всем сразу.
+        """
+        from app.types import NUDGE_CHAIN
+
+        since_dt = datetime.now(tz=_UTC) - timedelta(days=days)
+        since = since_dt.strftime("%Y-%m-%d %H:%M:%S")
+        kinds = sorted(kind.value for kind in NUDGE_CHAIN)
+        marks = ",".join("?" for _ in kinds)
+        sent = self._query(
+            f"SELECT conversation_id, kind, run_at FROM followup_task WHERE state = 'sent'"
+            f" AND run_at >= ? AND kind IN ({marks}) ORDER BY conversation_id, run_at",
+            (since, *kinds),
+        )
+        replies: dict[Any, list[datetime]] = {}
+        for row in self._query(
+            "SELECT conversation_id, created_at FROM message WHERE direction = 'in'"
+            " AND author = 'client' AND created_at >= ?",
+            (since,),
+        ):
+            moment = _parse_ts(row["created_at"])
+            if moment is not None:
+                replies.setdefault(row["conversation_id"], []).append(moment)
+        booked_at: dict[Any, datetime] = {}
+        for row in self._query(
+            "SELECT conversation_id, updated_at FROM lead WHERE status IN"
+            " ('trial_booked', 'converted', 'no_show') AND updated_at >= ?",
+            (since,),
+        ):
+            moment = _parse_ts(row["updated_at"])
+            if moment is not None:
+                booked_at[row["conversation_id"]] = moment
+
+        by_conv: dict[Any, list[tuple[str, datetime]]] = {}
+        for row in sent:
+            moment = _parse_ts(row["run_at"])
+            if moment is not None:
+                by_conv.setdefault(row["conversation_id"], []).append((str(row["kind"]), moment))
+
+        steps: dict[str, NudgeStepStats] = {}
+        booked_clients = 0
+        for conv_id, items in by_conv.items():
+            items.sort(key=lambda item: item[1])
+            booked = booked_at.get(conv_id)
+            if booked is not None and booked > items[0][1]:
+                booked_clients += 1
+            for position, (kind, moment) in enumerate(items):
+                until = (
+                    items[position + 1][1]
+                    if position + 1 < len(items)
+                    else moment + timedelta(days=NUDGE_REPLY_DAYS)
+                )
+                step = steps.setdefault(kind, NudgeStepStats(kind=kind))
+                step.sent += 1
+                if any(moment < reply <= until for reply in replies.get(conv_id, ())):
+                    step.replied += 1
+                if booked is not None and moment < booked <= until:
+                    step.booked += 1
+        return NudgeStats(
+            days=days, clients=len(by_conv), booked_clients=booked_clients, steps=steps
+        )
+
+    def nudge_plan(
+        self, conv_id: str, *, days: int = 30, quiet: tuple[int, int] | None = None
+    ) -> NudgePlan:
+        """Дожим одного клиента: что впереди, что уже ушло, не выключен ли он.
+
+        ``quiet`` — тихие часы владельца. Шаг, срок которого пришёлся на ночь, бот
+        отправит утром, и показывать нужно утро: «23:40» в карточке читалось бы так,
+        будто бот пишет клиентам ночью.
+        """
+        from app.types import NUDGE_CHAIN
+        from app.workers.tasks_followup import next_allowed_time
+
+        def planned(value: Any) -> datetime | None:
+            moment = _parse_ts(value)
+            if moment is None or quiet is None:
+                return self.local(moment)
+            zone = getattr(self._tz, "key", "Asia/Almaty")
+            return self.local(
+                next_allowed_time(moment, start_hour=quiet[0], end_hour=quiet[1], tz=zone)
+            )
+
+        since = (datetime.now(tz=_UTC) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+        kinds = sorted(kind.value for kind in NUDGE_CHAIN)
+        marks = ",".join("?" for _ in kinds)
+        rows = self._query(
+            f"SELECT kind, run_at, state FROM followup_task WHERE conversation_id = ?"
+            f" AND kind IN ({marks}) AND (state = 'pending' OR (state = 'sent' AND run_at >= ?))"
+            " ORDER BY run_at",
+            (conv_id, *kinds, since),
+        )
+        blocked = self._scalar(
+            "SELECT followup_blocked FROM conversation WHERE id = ?", (conv_id,)
+        )
+        return NudgePlan(
+            blocked=bool(blocked),
+            pending=[
+                NudgeTask(kind=str(row["kind"]), at=planned(row["run_at"]))
+                for row in rows
+                if row["state"] == "pending"
+            ],
+            sent=[
+                NudgeTask(kind=str(row["kind"]), at=self.local(_parse_ts(row["run_at"])))
+                for row in rows
+                if row["state"] == "sent"
+            ],
+        )
+
+    def stop_nudges(self, conv_id: str) -> bool:
+        """«Не дожимать»: бот больше не пишет этому клиенту первым.
+
+        То же, что стоп-слово клиента: снимаются все запланированные напоминания, а
+        новые не ставятся. На вопросы клиента бот отвечает как обычно.
+        """
+        if not self.exists:
+            return False
+        try:
+            with self._connect(write=True) as conn:
+                changed = conn.execute(
+                    "UPDATE conversation SET followup_blocked = 1 WHERE id = ?", (conv_id,)
+                ).rowcount
+                conn.execute(
+                    "UPDATE followup_task SET state = 'cancelled'"
+                    " WHERE conversation_id = ? AND state = 'pending'",
+                    (conv_id,),
+                )
+        except sqlite3.Error as exc:
+            _log.error("crm_stop_nudges_failed", error=str(exc), conversation_id=conv_id)
+            return False
+        return bool(changed)
+
+    def resume_nudges(self, conv_id: str) -> bool:
+        """Снимает запрет напоминаний. Цепочка начнётся, когда клиент напишет снова.
+
+        Если запрет поставил сам клиент стоп-словом, бот найдёт его в переписке перед
+        отправкой и выключит напоминания снова — просьбу клиента CRM не перебивает.
+        """
+        if not self.exists:
+            return False
+        try:
+            with self._connect(write=True) as conn:
+                changed = conn.execute(
+                    "UPDATE conversation SET followup_blocked = 0 WHERE id = ?", (conv_id,)
+                ).rowcount
+        except sqlite3.Error as exc:
+            _log.error("crm_resume_nudges_failed", error=str(exc), conversation_id=conv_id)
             return False
         return bool(changed)
 

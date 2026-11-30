@@ -27,6 +27,7 @@ from typing import Any, Final, Iterable, Literal, Mapping, Sequence
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from app.types import (
+    NUDGE_CHAIN,
     PHONE_E164_KZ_RE,
     SLUG_RE,
     ArtifactKind,
@@ -913,7 +914,13 @@ class FollowupRule(_Base):
     at_local_time: str | None = None
     only_work_hours: bool = True
     template_id: str
+    #: Сколько раз за ``followup_repeat_after_days`` дней; 0 — шаг выключен.
     max_times: int = Field(ge=0)
+    #: Уходит ли шаг дожима, если клиент закрыл разговор «спасибо» или «до встречи».
+    #: Владелец 10.2026: через полчаса после «спасибо» напоминать — навязчивость, поэтому
+    #: по умолчанию нет. Но «спасибо, подумаем» и тишина неделю — это и есть клиент,
+    #: которого дожимают (20.11.2026), и шагам «на следующий день» и дальше это разрешено.
+    after_goodbye: bool = False
 
     @field_validator("at_local_time")
     @classmethod
@@ -955,12 +962,48 @@ class CampaignPolicy(_Base):
     #: напоминаний не снимает и в историю модели не ложится — иначе рассылка сочла бы, что
     #: в диалоге отвечает администратор, и не написала бы клиенту.
     chat_openers: list[str] = Field(default_factory=lambda: ["."])
+    #: Касания тому, кто замолчал (владелец, 26.11.2026: «через месяц, затем через три
+    #: месяца и через полгода»): через сколько дней после последнего нашего сообщения без
+    #: ответа бот пишет снова. Шаг N — текст ``campaign.winback_N`` в ``i18n.yaml``.
+    #: Сроки задаёт ``policies.yaml``; нет их там — касаний нет. По умолчанию пусто
+    #: намеренно: прежняя база знаний (без текстов касаний) обязана проходить проверку и
+    #: с новым кодом, иначе запуск не сможет откатить к ней выпуск, который не сошёлся.
+    winback_days: list[float] = Field(default_factory=list, max_length=6)
+    #: Через сколько часов после последнего шага дожима без ответа клиент попадает в
+    #: «Возврат клиентов». Не сразу: ответ на «больше не беспокою» в тот же вечер — ещё
+    #: обычный разговор, а не возврат.
+    winback_wait_hours: float = Field(default=24.0, ge=0)
 
     @model_validator(mode="after")
     def _gap(self) -> "CampaignPolicy":
         if self.max_gap_minutes < self.min_gap_minutes:
             raise ValueError("campaign: max_gap_minutes меньше min_gap_minutes")
+        if any(day <= 0 for day in self.winback_days):
+            raise ValueError("campaign: срок касания (winback_days) должен быть больше нуля")
+        if any(later <= earlier for earlier, later in zip(self.winback_days, self.winback_days[1:])):
+            raise ValueError(
+                "campaign: касания (winback_days) идут по возрастанию сроков — каждое позже предыдущего"
+            )
         return self
+
+
+def _last_step_last(rules: Sequence[FollowupRule]) -> None:
+    """«Больше не беспокою» обязано уходить последним из включённых шагов дожима.
+
+    Иначе клиент прочитал бы прощание, а через день получил бы ещё одно напоминание.
+    Отправка это тоже стережёт (после последнего шага остальные снимаются), но срок,
+    поставленный не туда, лучше поймать при сохранении в CRM, чем молчанием в проде.
+    """
+    steps = [rule for rule in rules if rule.event in NUDGE_CHAIN and rule.max_times > 0]
+    last = next((rule for rule in steps if rule.event is FollowupKind.FU_LAST), None)
+    if last is None:
+        return
+    later = [rule.event.value for rule in steps if rule is not last and rule.delay_hours >= last.delay_hours]
+    if later:
+        raise ValueError(
+            "последнее напоминание дожима (fu_last) должно уходить позже остальных шагов, "
+            f"а {', '.join(later)} уходит не раньше него"
+        )
 
 
 class PoliciesFile(_Base):
@@ -984,6 +1027,10 @@ class PoliciesFile(_Base):
     #: нужно время собраться и доехать. Владелец меняет число без правки кода.
     trial_min_lead_hours: float = Field(default=2.0, ge=0)
     followup_policy: list[FollowupRule] = Field(default_factory=list)
+    #: Через сколько дней дожим можно пройти заново. Клиент, получивший всю цепочку в
+    #: сентябре и написавший снова в ноябре, — новый разговор, и дожать его так же
+    #: уместно. Считается по ушедшим шагам: каждый шаг — не больше ``max_times`` за срок.
+    followup_repeat_after_days: int = Field(default=30, ge=1)
     followup_stop_words: list[str] = Field(default_factory=list)
     #: Слова, которыми клиент закрывает разговор по-хорошему. Мягкая дожимка
     #: после них не назначается: напоминать человеку, который только что
@@ -1005,6 +1052,7 @@ class PoliciesFile(_Base):
             if rule.event in seen:
                 raise ValueError(f"дубликат правила follow-up '{rule.event.value}'")
             seen.add(rule.event)
+        _last_step_last(self.followup_policy)
         lowered = [word.lower() for word in self.followup_stop_words]
         if len(set(lowered)) != len(lowered):
             raise ValueError("стоп-слово follow-up повторяется")
@@ -1138,6 +1186,12 @@ def cross_reference_errors(
             errors.append(
                 f"policies.yaml: follow-up '{rule.event.value}' ссылается на "
                 f"отсутствующий ключ i18n '{rule.template_id}'"
+            )
+    for number in range(1, len(policies.campaign.winback_days) + 1):
+        if f"campaign.winback_{number}" not in i18n_keys:
+            errors.append(
+                f"policies.yaml: касание {number} (campaign.winback_days) без текста "
+                f"'campaign.winback_{number}' в i18n.yaml"
             )
     if pricing.city_settlement != gyms.city_settlement:
         errors.append(

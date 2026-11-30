@@ -30,6 +30,18 @@ def text(form: Mapping[str, Any], key: str, *, default: str = "") -> str:
     return str(form.get(key, default) or "").strip()
 
 
+def multiline(form: Mapping[str, Any], key: str) -> str:
+    """Текст из ``<textarea>``: строки через ``\n``, без пробелов по краям строк.
+
+    Браузер отправляет переносы как ``\r\n``. Сохранённые так, они отличались бы от
+    файла выпуска, и каждый многострочный текст после любого сохранения страницы
+    считался бы правленым владельцем — правки этого текста из выпуска перестали бы
+    доезжать до бота (``app.admin.kb_merge``).
+    """
+    raw = str(form.get(key, "") or "")
+    return "\n".join(line.rstrip() for line in raw.splitlines()).strip()
+
+
 def opt_text(form: Mapping[str, Any], key: str) -> str | None:
     """Строка или ``None``, если поле пустое."""
     value = text(form, key)

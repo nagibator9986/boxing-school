@@ -580,6 +580,15 @@ class CampaignContact(Base):
     send_attempt: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
     reminder_sent_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
     replied_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    #: Кто начал этот круг: ``bot`` — первое сообщение рассылки, ``manager`` — написала
+    #: администратор с номера бота, ``nudges`` — клиент не ответил на дожим бота. Пусто —
+    #: строка до 26.11.2026 (первое сообщение, если было, — бота).
+    started_by: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    #: Касания (``CampaignStatus.WINBACK``): с какого момента считаются сроки — последнее
+    #: наше сообщение без ответа, — сколько касаний ушло и когда последнее.
+    winback_since: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    winback_step: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
+    winback_last_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(TS, nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(TS, nullable=False, default=utcnow, onupdate=utcnow)

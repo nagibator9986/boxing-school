@@ -42,30 +42,115 @@
   </div>
 
   <div class="card">
-    <h2>Запись на пробное и напоминания</h2>
-    <div class="field"><label>За сколько часов до занятия ещё можно записаться на пробное</label>
-      <input type="number" step="0.5" min="0" name="trial_min_lead_hours" value="{{ doc.get('trial_min_lead_hours', 2) }}" style="width:120px">
-      <div class="hint">Если до ближайшего занятия меньше — бот записывает на следующее.</div></div>
+    <h2>Дожим: клиент замолчал и не записался на пробное</h2>
+    <p class="page-note">Бот пишет клиенту, который не ответил и ещё не записан на пробное. Сроки считаются от последнего ответа бота.
+      Цепочку обрывают запись на пробное, стоп-слово, вошедший в диалог администратор и последний шаг.
+      Ответил клиент — после ответа бота цепочка продолжится со следующего шага, а не начнётся заново.
+      Ночью бот не пишет: напоминание переносится на утро (тихие часы — в «Настройках»).</p>
+    {% if stats and stats.clients %}
+    <div class="field">
+      <label>Как работает за {{ stats.days }} дней</label>
+      <div class="hint">Напоминания получили клиентов: {{ stats.clients }}, из них записались на пробное: {{ stats.booked_clients }}.
+        «Ответили» и «записались» засчитываются тому шагу, после которого это случилось.</div>
+      <table>
+        <thead><tr><th>Шаг</th><th class="num">Ушло</th><th class="num">Ответили</th><th class="num">Записались</th></tr></thead>
+        <tbody>
+        {% for rule, label, phrase in nudges %}
+          {% set st = stats.steps.get(rule.get('event')) %}
+          <tr><td>{{ loop.index }}. {{ label }}</td>
+            <td class="num">{{ st.sent if st else 0 }}</td>
+            <td class="num">{{ st.replied if st else 0 }}</td>
+            <td class="num">{{ st.booked if st else 0 }}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
     <table>
-      <thead><tr><th>Напоминание</th><th>Через сколько часов</th><th>В какое время</th><th>Сколько раз</th><th>Не ночью</th></tr></thead>
+      <thead><tr><th>Шаг</th><th>Через сколько часов</th><th>Сколько раз</th><th>После «спасибо»</th><th style="width:46%">Текст</th></tr></thead>
       <tbody>
-      {% for rule, label in followups %}
+      {% for rule, label, phrase in nudges %}
         {% set ev = rule.get('event') %}
         <tr>
-          <td>{{ label }}<div class="mini">текст — на странице «Тексты», ключ {{ rule.get('template_id') }}</div></td>
-          <td><input type="text" name="fu::{{ ev }}::delay_hours" value="{{ rule.get('delay_hours') }}" style="width:80px">{% if ev.startswith('trial_') %}<div class="mini">минус — за столько часов до занятия</div>{% endif %}</td>
-          <td>{% if rule.get('at_local_time') is not none %}<input type="text" name="fu::{{ ev }}::at_local_time" value="{{ rule.get('at_local_time') or '' }}" placeholder="09:30" style="width:80px">{% else %}<span class="mini">—</span>{% endif %}</td>
-          <td><input type="number" min="0" name="fu::{{ ev }}::max_times" value="{{ rule.get('max_times', 1) }}" style="width:64px"><div class="mini">0 — выключено</div></td>
-          <td><input type="checkbox" name="fu::{{ ev }}::only_work_hours" value="1" {{ 'checked' if rule.get('only_work_hours', True) }}></td>
+          <td><b>{{ loop.index }}. {{ label }}</b><div class="mini">{{ when_text(rule.get('delay_hours')) }} после ответа бота</div></td>
+          <td><input type="text" name="fu::{{ ev }}::delay_hours" value="{{ rule.get('delay_hours') }}" style="width:80px"><div class="mini">24 — сутки, 168 — неделя</div></td>
+          <td><input type="number" min="0" name="fu::{{ ev }}::max_times" value="{{ rule.get('max_times', 1) }}" style="width:64px"><div class="mini">0 — шаг выключен</div></td>
+          <td><input type="checkbox" name="fu::{{ ev }}::after_goodbye" value="1" {{ 'checked' if rule.get('after_goodbye') }}>
+            <div class="mini">уходит, даже если клиент написал «спасибо»</div>
+            <input type="hidden" name="fu::{{ ev }}::only_work_hours" value="{{ '1' if rule.get('only_work_hours', True) else '' }}"></td>
+          <td><textarea name="fu::{{ ev }}::text_ru" rows="4" placeholder="по-русски">{{ phrase.get('ru') or '' }}</textarea>
+            <textarea name="fu::{{ ev }}::text_kk" rows="4" placeholder="по-казахски">{{ phrase.get('kk') or '' }}</textarea></td>
         </tr>
       {% endfor %}
       </tbody>
     </table>
-    <div class="field">
-      <label>Слова прощания: после них бот не напоминает о разговоре</label>
-      <textarea name="followup_closing_words" rows="4">{{ (doc.get('followup_closing_words') or []) | join('\n') }}</textarea>
-      <div class="hint">По одному в строке: «спасибо», «до встречи». В отличие от стоп-слов, на следующий вопрос клиента бот ответит как обычно.</div>
+    <div class="field"><div class="hint">Строка текста с <code>{gym}</code> уходит, только если известен зал, о котором говорили с клиентом (из записи или из карточки расписания, которую он видел), — иначе бот её пропускает. <code>{gym_title}</code> — только название зала.
+      Последний шаг обещает больше не писать — и после него бот правда не пишет, поэтому его срок должен быть позже остальных.</div></div>
+    <div class="row">
+      <div class="field"><label>Через сколько дней цепочку можно пройти заново</label>
+        <input type="number" min="1" name="followup_repeat_after_days" value="{{ doc.get('followup_repeat_after_days', 30) }}" style="width:120px">
+        <div class="hint">Клиент получил все шаги, а через месяц написал снова — это новый разговор, и дожим начнётся сначала.</div></div>
     </div>
+    <div class="field">
+      <label>Слова прощания</label>
+      <textarea name="followup_closing_words" rows="4">{{ (doc.get('followup_closing_words') or []) | join('\n') }}</textarea>
+      <div class="hint">По одному в строке: «спасибо», «до встречи». После них не уходят шаги без галочки «После «спасибо»». В отличие от стоп-слов, на следующий вопрос клиента бот ответит как обычно.</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>После дожима: касания через месяц, три и полгода</h2>
+    <p class="page-note">Клиент не ответил и на последний шаг дожима — через {{ winback_wait_hours }} ч. он попадает в
+      <a href="{{ url_for('campaign.index') }}#waiting">«Возврат клиентов» → «Ждём ответа»</a>. Туда же попадает тот, кому написали
+      из «Возврата клиентов» (бот или администратор сама) и кто промолчал и после напоминания. Бот пишет ему снова в сроки ниже,
+      считая от последнего нашего сообщения без ответа. Ответил — касания кончаются, разговор ведёт бот; замолчит снова после
+      дожима — касания начнутся заново. Стоп-слово, запись на пробное и покупка касания обрывают.
+      Темп общий с рассылкой: сколько сообщений в день и в какие часы — в «Настройках», там же выключатель
+      «Бот сам ведёт «Возврат клиентов»».</p>
+    <table>
+      <thead><tr><th>Касание</th><th>Через сколько дней</th><th style="width:56%">Текст</th></tr></thead>
+      <tbody>
+      {% for step in winback %}
+        <tr>
+          <td><b>{{ loop.index }}</b><div class="mini">{% if step.when %}{{ step.when }} после последнего сообщения без ответа{% else %}выключено{% endif %}</div></td>
+          <td><input type="text" name="wb::{{ loop.index }}::days" value="{{ step.days }}" placeholder="{{ step.placeholder or '' }}" style="width:80px"><div class="mini">30 — месяц, 90 — три месяца, 180 — полгода; пусто — касания нет</div></td>
+          <td><textarea name="wb::{{ loop.index }}::text_ru" rows="4" placeholder="по-русски">{{ step.phrase.get('ru') or '' }}</textarea>
+            <textarea name="wb::{{ loop.index }}::text_kk" rows="4" placeholder="по-казахски">{{ step.phrase.get('kk') or '' }}</textarea></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% if not winback[0].when %}<div class="flash error">Касаний сейчас нет: сроки не заданы. Впишите дни и тексты — и бот начнёт писать замолчавшим.</div>{% endif %}
+    <div class="field"><div class="hint">Каждое касание — позже предыдущего; выключать — с последнего. Последнее обещает больше не писать — после него бот правда не пишет.
+      Строка с <code>{gym_title}</code> уходит, только если зал известен из заявки, <code>{child}</code> — имя ребёнка из заявки; иначе строка пропускается.</div></div>
+    <div class="field"><label>Через сколько часов после последнего шага дожима клиент попадает в «Возврат клиентов»</label>
+      <input type="text" name="wb::wait_hours" value="{{ winback_wait_hours }}" style="width:120px">
+      <div class="hint">Не сразу: ответ на «больше не беспокою» в тот же вечер — ещё обычный разговор, а не возврат.</div></div>
+  </div>
+
+  <div class="card">
+    <h2>Запись на пробное и напоминания о нём</h2>
+    <div class="field"><label>За сколько часов до занятия ещё можно записаться на пробное</label>
+      <input type="number" step="0.5" min="0" name="trial_min_lead_hours" value="{{ doc.get('trial_min_lead_hours', 2) }}" style="width:120px">
+      <div class="hint">Если до ближайшего занятия меньше — бот записывает на следующее.</div></div>
+    <table>
+      <thead><tr><th>Напоминание</th><th>Через сколько часов</th><th>В какое время</th><th>Сколько раз</th><th>Не ночью</th><th style="width:40%">Текст</th></tr></thead>
+      <tbody>
+      {% for rule, label, phrase in followups %}
+        {% set ev = rule.get('event') %}
+        <tr>
+          <td>{{ label }}</td>
+          <td><input type="text" name="fu::{{ ev }}::delay_hours" value="{{ rule.get('delay_hours') }}" style="width:80px">{% if ev.startswith('trial_') %}<div class="mini">минус — за столько часов до занятия</div>{% endif %}</td>
+          <td>{% if rule.get('at_local_time') is not none %}<input type="text" name="fu::{{ ev }}::at_local_time" value="{{ rule.get('at_local_time') or '' }}" placeholder="09:30" style="width:80px">{% else %}<span class="mini">—</span>{% endif %}</td>
+          <td><input type="number" min="0" name="fu::{{ ev }}::max_times" value="{{ rule.get('max_times', 1) }}" style="width:64px"><div class="mini">0 — выключено</div></td>
+          <td><input type="checkbox" name="fu::{{ ev }}::only_work_hours" value="1" {{ 'checked' if rule.get('only_work_hours', True) }}></td>
+          <td><textarea name="fu::{{ ev }}::text_ru" rows="4" placeholder="по-русски">{{ phrase.get('ru') or '' }}</textarea>
+            <textarea name="fu::{{ ev }}::text_kk" rows="4" placeholder="по-казахски">{{ phrase.get('kk') or '' }}</textarea></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <div class="field"><div class="hint">{child} — имя ребёнка, {time} — время занятия, {gym} — зал и адрес из записи.</div></div>
   </div>
 
   <div class="actions"><button class="btn primary" type="submit">Сохранить правила</button></div>

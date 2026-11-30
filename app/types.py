@@ -416,14 +416,28 @@ class FactSource(str, Enum):
 
 
 class FollowupKind(str, Enum):
+    #: Дожим — цепочка для клиента, который замолчал и не записался на пробное
+    #: (:data:`NUDGE_CHAIN`). Порядок шагов задают сроки в ``kb/policies.yaml``.
     FU_SOFT = "fu_soft"
     FU_VALUE = "fu_value"
+    #: Ответ на сомнения: «потянет ли без подготовки», «не страшно ли».
+    FU_DOUBT = "fu_doubt"
+    #: Последнее сообщение цепочки — «больше не беспокою». После него шаги не уходят.
+    FU_LAST = "fu_last"
     #: Устарело: осталось ради задач, запланированных до 22.09.2026.
     TRIAL_REMINDER_20H = "trial_reminder_20h"
     #: Утро того дня, на который записан клиент.
     TRIAL_REMINDER_MORNING = "trial_reminder_morning"
     TRIAL_REMINDER_2H = "trial_reminder_2h"
     NO_SHOW = "no_show"
+
+
+#: Шаги дожима. Владелец 20.11.2026: «если клиент не ответил, ряд сообщений с
+#: периодичностью, пока не дошёл до пробного». Напоминания о записанном пробном
+#: сюда не входят: это не дожим, а забота о том, кто уже записан.
+NUDGE_CHAIN: frozenset[FollowupKind] = frozenset(
+    {FollowupKind.FU_SOFT, FollowupKind.FU_VALUE, FollowupKind.FU_DOUBT, FollowupKind.FU_LAST}
+)
 
 
 class ManagerCardKind(str, Enum):

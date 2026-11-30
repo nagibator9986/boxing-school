@@ -25,10 +25,20 @@
 Ещё одно правило, из здравого смысла: если клиент ответил после того, как
 напоминание было запланировано, мягкие «остались вопросы?» отменяются — разговор
 и так идёт.
+
+**Дожим** (владелец 20.11.2026): клиенту, который замолчал и так и не записался на
+пробное, уходит не одно напоминание, а цепочка — ``NUDGE_CHAIN``, сроки и тексты в
+``kb/policies.yaml`` и CRM («Правила бота»). Все шаги ставятся сразу, сроком от ответа
+бота. Цепочку обрывает запись на пробное, стоп-слово, вошедший в диалог человек и
+последний шаг («больше не беспокою»). Ответ клиента её не обнуляет: после ответа бота
+она продолжается со следующего неотправленного шага — иначе каждое «подумаем»
+запускало бы «остались вопросы?» заново. Пройти цепочку заново можно через
+``followup_repeat_after_days`` дней: это уже новый разговор.
 """
 
 from __future__ import annotations
 
+import string
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Final, Sequence
@@ -46,6 +56,7 @@ from app.logging_conf import bind_correlation, clear_correlation, get_logger
 from app.observability import metrics
 from app.storage.models import Conversation, FollowupTask
 from app.types import (
+    NUDGE_CHAIN,
     ChannelKind,
     ConversationState,
     DecisionAction,
@@ -77,9 +88,14 @@ _DEAD_STATES: Final[frozenset[str]] = frozenset(
     }
 )
 
-#: Мягкие напоминания: отменяются, если клиент ответил сам.
-_SOFT_KINDS: Final[frozenset[FollowupKind]] = frozenset(
-    {FollowupKind.FU_SOFT, FollowupKind.FU_VALUE}
+#: Мягкие напоминания — шаги дожима: отменяются, если клиент ответил сам.
+_SOFT_KINDS: Final[frozenset[FollowupKind]] = NUDGE_CHAIN
+
+#: Заявка, после которой дожимать некого: записан, уже ученик или не наш клиент.
+#: Администратор мог поставить статус в CRM, не написав в чат, — поэтому статус
+#: проверяется и в момент отправки, а не только когда шаги ставились.
+_NUDGE_DONE_STATUSES: Final[frozenset[str]] = frozenset(
+    {LeadStatus.TRIAL_BOOKED.value, LeadStatus.CONVERTED.value, LeadStatus.NOT_TARGET.value}
 )
 
 #: Напоминания, привязанные к времени пробного занятия, а не к «сейчас».
@@ -223,9 +239,16 @@ async def send_followup_job(ctx: dict[str, Any], task_id: str) -> None:
                 await session.rollback()
                 log.info("followup_lost_race", task_id=str(tid), kind=kind.value)
                 return
-            await repo_conversation.set_followup(
-                session, conv.id, stage=int(conv.followup_stage) + 1
-            )
+            if kind in NUDGE_CHAIN:
+                # Счётчик — сколько шагов дожима ушло подряд без ответа клиента. Напоминания
+                # о записанном пробном его не трогают: записанному «сегодня в 19:00» и
+                # «через два часа» не должны съедать дожим, если запись потом сорвётся.
+                await repo_conversation.set_followup(
+                    session, conv.id, stage=int(conv.followup_stage) + 1
+                )
+            if kind is FollowupKind.FU_LAST:
+                # «Больше не беспокою» — значит, больше не беспокоим.
+                await _cancel_chain(session, conv.id, reason="last_step_sent")
             await session.commit()
 
         try:
@@ -291,12 +314,18 @@ async def schedule_followups(
     policy: Sequence[FollowupRule],
     client_text: str = "",
     closing_words: Sequence[str] = (),
+    repeat_after_days: float | None = None,
 ) -> list[UUID]:
     """Планирует напоминания по итогу хода. Возвращает id созданных задач.
 
     Ничего не отправляет и не коммитит: строки лягут в ту же транзакцию, что и
     остальной ход пайплайна, а разошлёт их сметка по расписанию.
+
+    ``repeat_after_days`` — за сколько дней считаются уже ушедшие шаги дожима: шаг с
+    ``max_times: 1``, ушедший раньше, снова доступен. ``None`` — за всё время.
     """
+    from app.storage import repo_conversation
+
     from app.storage import repo_lead
 
     settings = get_settings()
@@ -308,14 +337,18 @@ async def schedule_followups(
         # Клиент попросил не писать: блокируем диалог навсегда и снимаем всё запланированное.
         await block_followups(session, conv.id, reason="stop_word")
         return []
-    if int(conv.followup_stage) >= int(settings.followup_max_attempts):
-        return []
+    if int(conv.followup_stage):
+        # Клиент написал — шаги дожима «подряд без ответа» считаются заново. Какие шаги
+        # уже ушли, помнят строки followup_task: цепочка продолжится со следующего.
+        await repo_conversation.set_followup(session, conv.id, stage=0)
 
     # Разговор закончен по-хорошему. Напоминание через полчаса после «спасибо большое» —
     # навязчивость; владелец просил дожимать тех, кто замолчал на середине, а не тех,
     # кто попрощался. Но напоминание о записанном пробном — не дожим: раньше «Спасибо»
     # после записи снимало и его (каждый ответ клиента отменяет запланированное и
     # планирует заново), и записанный клиент оставался без «сегодня в 19:00».
+    # Но «спасибо, подумаем» и неделя тишины — ровно тот клиент, которого дожимают: шаги
+    # с ``after_goodbye`` (на следующий день и дальше) уходят и после прощания.
     closing = is_closing_phrase(client_text, closing_words=closing_words)
     if closing:
         log.info("followups_skipped_closing", conv_id=str(conv.id))
@@ -330,7 +363,7 @@ async def schedule_followups(
     for rule in policy:
         if rule.max_times <= 0:
             continue
-        if closing and rule.event not in _TRIAL_ANCHORED:
+        if closing and rule.event not in _TRIAL_ANCHORED and not rule.after_goodbye:
             continue
         if not _rule_applies(rule.event, booked=booked, trial_slot=trial_slot):
             continue
@@ -339,7 +372,10 @@ async def schedule_followups(
             continue
         if rule.event in _TRIAL_ANCHORED and run_at < now + _TRIAL_REMINDER_MIN_GAP:
             continue
-        if await _times_used(session, conv.id, rule.event) >= rule.max_times:
+        since = _count_since(
+            rule.event, now=now, trial_slot=trial_slot, repeat_after_days=repeat_after_days
+        )
+        if await _times_used(session, conv.id, rule.event, since=since) >= rule.max_times:
             continue
 
         # Одноимённая незапущенная задача заменяется: срок мог сдвинуться.
@@ -381,6 +417,23 @@ async def cancel_followups(
         conditions.append(FollowupTask.kind.not_in([kind.value for kind in _TRIAL_ANCHORED]))
     result = await session.execute(
         sa.update(FollowupTask).where(*conditions).values(state=STATE_CANCELLED)
+    )
+    count = int(result.rowcount or 0)
+    if count:
+        log.info("followups_cancelled", conv_id=str(conv_id), count=count, reason=reason)
+    return count
+
+
+async def _cancel_chain(session: AsyncSession, conv_id: UUID, *, reason: str) -> int:
+    """Снимает незапущенные шаги дожима; напоминания о записанном пробном остаются."""
+    result = await session.execute(
+        sa.update(FollowupTask)
+        .where(
+            FollowupTask.conversation_id == conv_id,
+            FollowupTask.state == STATE_PENDING,
+            FollowupTask.kind.in_([kind.value for kind in NUDGE_CHAIN]),
+        )
+        .values(state=STATE_CANCELLED)
     )
     count = int(result.rowcount or 0)
     if count:
@@ -489,8 +542,10 @@ async def _skip_reason(
         return "operator"
     if int(task.attempt) >= int(settings.followup_max_attempts):
         return "attempts"
-    if int(conv.followup_stage) >= int(settings.followup_max_attempts):
+    if kind in NUDGE_CHAIN and int(conv.followup_stage) >= int(settings.followup_max_attempts):
         return "attempts"
+    if kind in NUDGE_CHAIN and await _nudge_done(session, conv):
+        return "booked"
 
     stop_word = await _stop_word_in_dialog(session, conv)
     if stop_word is not None:
@@ -520,6 +575,14 @@ async def _skip_reason(
     if not within_service_window(conv, now):
         return "window"
     return None
+
+
+async def _nudge_done(session: AsyncSession, conv: Conversation) -> bool:
+    """Дожимать уже некого: клиент записан, стал учеником или отмечен «не наш»."""
+    from app.storage import repo_lead
+
+    lead = await repo_lead.get_by_conversation(session, conv.id)
+    return getattr(lead, "status", None) in _NUDGE_DONE_STATUSES
 
 
 async def _trial_started(session: AsyncSession, conv: Conversation, now: datetime) -> bool:
@@ -587,16 +650,21 @@ async def _build_message(
     slot = _aware(getattr(lead, "trial_slot", None))
     if slot is not None:
         params["time"] = _to_zone(slot, get_settings().timezone).strftime("%H:%M")
-    gym_id = getattr(lead, "gym_id", None)
-    if gym_id:
-        gym = kb.gym(gym_id)
-        title = gym.title.get(lang) if gym is not None else None
-        address = gym.address.get(lang) if gym is not None else None
+    gym = kb.gym(getattr(lead, "gym_id", None) or "")
+    if gym is None and kind in NUDGE_CHAIN:
+        gym = await _discussed_gym(session, conv, kb)
+    if gym is not None:
+        title = gym.title.get(lang)
+        address = gym.address.get(lang)
         if title:
             params["gym"] = f"{title}, {address}" if address else title
+            params["gym_title"] = title
 
     try:
-        text = kb.text(rule.template_id, lang, **params)
+        if kind in NUDGE_CHAIN:
+            text = _render_optional_lines(kb, rule.template_id, lang, params)
+        else:
+            text = kb.text(rule.template_id, lang, **params)
     except Exception as exc:  # noqa: BLE001 - нет ключа или не хватает плейсхолдера
         log.warning(
             "followup_template_failed",
@@ -617,6 +685,59 @@ async def _build_message(
         kind=OutboundKind.FOLLOWUP,
         text=text.strip(),
     )
+
+
+def _render_optional_lines(kb: Any, key: str, lang: Language, params: dict[str, Any]) -> str:
+    """Текст шага дожима: строка с неизвестной подстановкой выпадает целиком.
+
+    «Зал, о котором мы говорили: {gym}» уместна, только когда зал известен. Держать по
+    два текста на шаг (с залом и без) владелец не стал бы — а оставить в сообщении
+    «{gym}» нельзя. Поэтому строка с недостающим значением просто не уходит.
+    """
+    value = kb.i18n.strings.get(key)
+    if value is None:
+        raise KeyError(key)
+    template = value.get(lang) or value.ru or ""
+    kept = [
+        line
+        for line in template.splitlines()
+        if all(field in params for field in _placeholders(line))
+    ]
+    return string.Formatter().vformat("\n".join(kept), (), params)
+
+
+def _placeholders(line: str) -> list[str]:
+    """Имена подстановок в строке шаблона: ``{gym}`` → ``gym``."""
+    return [field for _, field, _, _ in string.Formatter().parse(line) if field]
+
+
+async def _discussed_gym(session: AsyncSession, conv: Conversation, kb: Any) -> Any:
+    """Зал, о котором шёл разговор: последний, чью карточку, дорогу или точку видел клиент.
+
+    Заявки до записи нет, и зала в ней тоже, — но если бот присылал расписание одного
+    зала, клиент выбирал именно его. Общий список залов зала не называет.
+    """
+    from app.storage import repo_message
+    from app.tools.freshness import SentRow, schedule_gyms
+
+    try:
+        rows = await repo_message.sent_rows(session, conv.id, limit=_GYM_LOOKBACK)
+    except Exception:  # noqa: BLE001 - без зала шаг всё равно уходит, просто без строки о нём
+        return None
+    for created_at, payload in rows:
+        for artifact_id in SentRow.from_payload(created_at, payload).artifact_ids:
+            gyms = schedule_gyms(kb, artifact_id)
+            if not gyms:
+                artifact = kb.artifact(artifact_id)
+                owner = kb.gym(getattr(artifact, "gym_id", None) or "") if artifact is not None else None
+                gyms = (owner,) if owner is not None else ()
+            if len(gyms) == 1 and gyms[0].active:
+                return gyms[0]
+    return None
+
+
+#: Сколько последних исходящих просматривается в поисках зала, о котором говорили.
+_GYM_LOOKBACK: Final[int] = 40
 
 
 async def _enqueue(session: AsyncSession, message: OutboundMessage) -> UUID:
@@ -650,23 +771,50 @@ async def _finish(
     return int(result.rowcount or 0) > 0
 
 
-async def _times_used(session: AsyncSession, conv_id: UUID, kind: FollowupKind) -> int:
-    """Сколько раз это напоминание уже уходило в диалоге."""
-    stmt = (
-        sa.select(sa.func.count())
-        .select_from(FollowupTask)
-        .where(
-            FollowupTask.conversation_id == conv_id,
-            FollowupTask.kind == kind.value,
-            FollowupTask.state == STATE_SENT,
-        )
-    )
+async def _times_used(
+    session: AsyncSession, conv_id: UUID, kind: FollowupKind, *, since: datetime | None = None
+) -> int:
+    """Сколько раз это напоминание уже уходило в диалоге (с ``since``, если задан)."""
+    conditions = [
+        FollowupTask.conversation_id == conv_id,
+        FollowupTask.kind == kind.value,
+        FollowupTask.state == STATE_SENT,
+    ]
+    if since is not None:
+        conditions.append(FollowupTask.run_at >= since)
+    stmt = sa.select(sa.func.count()).select_from(FollowupTask).where(*conditions)
     return int((await session.execute(stmt)).scalar_one() or 0)
+
+
+def _count_since(
+    kind: FollowupKind,
+    *,
+    now: datetime,
+    trial_slot: datetime | None,
+    repeat_after_days: float | None,
+) -> datetime | None:
+    """С какого момента считать уже ушедшие напоминания этого вида.
+
+    Дожим — за последние ``repeat_after_days`` дней. Напоминание о пробном — только то,
+    что уходило к нынешней записи: раньше счёт шёл за всё время, и записанный повторно
+    (перенос, новая запись после пропуска) оставался без «сегодня в 19:00», потому что
+    такое уже уходило к прошлой записи.
+    """
+    if kind in _TRIAL_ANCHORED:
+        slot = _aware(trial_slot)
+        return slot - _TRIAL_REMINDER_SPAN if slot is not None else None
+    if kind in NUDGE_CHAIN and repeat_after_days:
+        return now - timedelta(days=float(repeat_after_days))
+    return None
 
 
 #: Напоминание о пробном, которое пришлось бы на ближайший час после записи,
 #: дублирует только что отправленное подтверждение — такое не назначается.
 _TRIAL_REMINDER_MIN_GAP: Final[timedelta] = timedelta(hours=1)
+
+#: Напоминания к одной записи уходят в пределах суток до неё: утро дня занятия и за
+#: два часа. Отправленное раньше этого окна относилось к прошлой записи.
+_TRIAL_REMINDER_SPAN: Final[timedelta] = timedelta(days=1)
 
 
 def _rule_applies(

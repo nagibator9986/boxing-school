@@ -15,9 +15,10 @@ from typing import Any
 from flask import Blueprint, abort, flash, redirect, render_template, request, url_for
 
 from app.admin.media_store import MediaWriteError, register_media, video_channels
+from app.campaign.messages import WINBACK_PREFIX
 from app.kb import loader as kb_loader
-from app.types import ArtifactKind, FactSource, GapRef, Scope
-from crm.app import config, editor, login_required, snapshot
+from app.types import NUDGE_CHAIN, ArtifactKind, FactSource, GapRef, Scope
+from crm.app import config, data, editor, login_required, snapshot
 from crm.forms import (
     bilingual,
     choice,
@@ -25,6 +26,7 @@ from crm.forms import (
     flag,
     integer,
     lines,
+    multiline,
     opt_float,
     opt_integer,
     opt_text,
@@ -450,6 +452,7 @@ def media_delete(artifact_id: str) -> Any:
 def policies() -> Any:
     """Правила поведения бота: часы работы, эскалации, напоминания, запреты."""
     document = editor().load("policies.yaml")
+    phrases = editor().load("i18n.yaml")
 
     if request.method == "POST":
         stop = _incomplete(url_for("kb_content.policies"))
@@ -478,22 +481,172 @@ def policies() -> Any:
             document["trial_min_lead_hours"] = _number(lead_hours)
         if "followup_closing_words" in form:
             document["followup_closing_words"] = lines(form, "followup_closing_words")
-        _read_followups(form, document.get("followup_policy") or [])
-        return _save(
-            {"policies.yaml": document}, back=url_for("kb_content.policies"), ok="Правила сохранены."
-        )
+        repeat_days = opt_integer(form, "followup_repeat_after_days")
+        if repeat_days is not None:
+            document["followup_repeat_after_days"] = max(1, repeat_days)
+        rules = document.get("followup_policy") or []
+        _read_followups(form, rules)
+        documents: dict[str, Any] = {"policies.yaml": document}
+        # Тексты напоминаний правятся рядом со сроками: «через сутки» без того, что уйдёт
+        # через сутки, владельцу ни о чём не говорит. Файл фраз сохраняется, только если
+        # текст правда поменяли, — иначе каждое сохранение правил трогало бы и его.
+        texts_changed = _read_followup_texts(form, rules, phrases)
+        # Касания «Возврата клиентов» (владелец 26.11.2026) — продолжение дожима, поэтому
+        # их сроки и тексты здесь же, под ним.
+        if _read_winback(form, document, phrases):
+            texts_changed = True
+        if texts_changed:
+            documents["i18n.yaml"] = phrases
+        return _save(documents, back=url_for("kb_content.policies"), ok="Правила сохранены.")
 
+    strings = phrases.get("strings") or {}
     rules = [
-        (rule, FOLLOWUP_LABELS.get(str(rule.get("event")), str(rule.get("event"))))
+        (
+            rule,
+            FOLLOWUP_LABELS.get(str(rule.get("event")), str(rule.get("event"))),
+            strings.get(str(rule.get("template_id"))) or {},
+        )
         for rule in document.get("followup_policy") or []
     ]
-    return render_template("policies.html", doc=document, followups=rules)
+    chain = {kind.value for kind in NUDGE_CHAIN}
+    campaign = _campaign_section(document)
+    return render_template(
+        "policies.html",
+        doc=document,
+        nudges=[row for row in rules if str(row[0].get("event")) in chain],
+        followups=[row for row in rules if str(row[0].get("event")) not in chain],
+        stats=_nudge_stats(),
+        labels=FOLLOWUP_LABELS,
+        when_text=when_text,
+        winback=[
+            {
+                "days": _number(float(days)) if days is not None else "",
+                "when": when_text(float(days) * 24) if days is not None else "",
+                "placeholder": _number(float(suggested)),
+                "phrase": strings.get(f"{WINBACK_PREFIX}{number}") or {},
+            }
+            for number, (days, suggested) in enumerate(
+                zip(_padded(campaign["winback_days"]), _SUGGESTED_WINBACK_DAYS + [None] * 6), start=1
+            )
+        ],
+        winback_wait_hours=_number(float(campaign["winback_wait_hours"])),
+    )
+
+
+#: Что предложить, когда сроков касаний в файле нет: слова владельца 26.11.2026 — «через
+#: месяц, затем через три месяца и через полгода». Пустые поля — касаний нет.
+_SUGGESTED_WINBACK_DAYS: list[float] = [30.0, 90.0, 180.0]
+
+
+def _padded(days: list[Any]) -> list[Any]:
+    """Сроки касаний для таблицы: заданные и пустые строки до трёх — выключенное касание
+    можно вернуть, вписав срок."""
+    return list(days) + [None] * max(0, len(_SUGGESTED_WINBACK_DAYS) - len(days))
+
+
+def _campaign_section(document: Any) -> dict[str, Any]:
+    """Сроки касаний из файла; чего в файле нет — по умолчанию модели, как их видит бот."""
+    from app.kb.models import CampaignPolicy
+
+    defaults = CampaignPolicy()
+    section = document.get("campaign") or {}
+    return {
+        "winback_days": list(section.get("winback_days", defaults.winback_days) or []),
+        "winback_wait_hours": section.get("winback_wait_hours", defaults.winback_wait_hours),
+    }
+
+
+def _read_winback(form: Any, document: Any, phrases: Any) -> bool:
+    """Сроки и тексты касаний из формы правил. ``True`` — поменялись тексты (``i18n.yaml``).
+
+    Сроки пишутся в файл, только если их правда поменяли: файл остаётся таким, каким его
+    знает выпуск, и слияние выпуска с CRM не видит ложных правок. Порядок и проверку
+    (каждое касание позже предыдущего) стережёт база знаний при сохранении.
+    """
+    current = _campaign_section(document)
+    # Касания по порядку строк формы; пустой срок — касание выключено (выключать — с конца:
+    # текст N принадлежит касанию N).
+    days: list[Any] = []
+    for number in range(1, 7):
+        field = f"wb::{number}::days"
+        if field not in form:
+            continue
+        value = opt_float(form, field)
+        if value is not None:
+            days.append(_number(value))
+    if days != [_number(float(day)) for day in current["winback_days"]]:
+        document.setdefault("campaign", {})["winback_days"] = days
+    wait = opt_float(form, "wb::wait_hours")
+    if wait is not None and _number(wait) != _number(float(current["winback_wait_hours"])):
+        document.setdefault("campaign", {})["winback_wait_hours"] = _number(wait)
+
+    strings = phrases.setdefault("strings", {})
+    changed = False
+    for number in range(1, len(days) + 1):
+        key = f"{WINBACK_PREFIX}{number}"
+        for lang in ("ru", "kk"):
+            field = f"wb::{number}::text_{lang}"
+            if field not in form:
+                continue
+            value = multiline(form, field) or None
+            entry = strings.get(key)
+            if value == ((entry.get(lang) if entry is not None else None) or None):
+                continue
+            if entry is None:
+                entry = strings[key] = {}
+            entry[lang] = value
+            changed = True
+    return changed
+
+
+def when_text(hours: Any) -> str:
+    """«через 30 минут», «через 3 дня» — срок шага словами, рядом с числом часов."""
+    try:
+        value = float(hours)
+    except (TypeError, ValueError):
+        return ""
+    if value < 0:
+        return f"за {_count(-value, ('час', 'часа', 'часов'))} до занятия"
+    if value < 1:
+        return f"через {_count(round(value * 60), ('минуту', 'минуты', 'минут'))}"
+    if value < 24 or value % 24:
+        return f"через {_count(value, ('час', 'часа', 'часов'))}"
+    return f"через {_count(value / 24, ('день', 'дня', 'дней'))}"
+
+
+def _count(value: float, forms: tuple[str, str, str]) -> str:
+    """Число со словом в нужной форме: 1 день, 3 дня, 7 дней; дробное — «1.5 часа»."""
+    if not float(value).is_integer():
+        return f"{value:g} {forms[1]}"
+    number = int(value)
+    tail, tens = number % 10, number % 100
+    if tail == 1 and tens != 11:
+        word = forms[0]
+    elif 2 <= tail <= 4 and not 12 <= tens <= 14:
+        word = forms[1]
+    else:
+        word = forms[2]
+    return f"{number} {word}"
+
+
+def _nudge_stats() -> Any:
+    """Итоги дожима для страницы правил. Сбой подсчёта страницу не роняет."""
+    try:
+        return data().nudge_stats(days=NUDGE_STATS_DAYS)
+    except Exception:  # noqa: BLE001 - без статистики правила всё равно правятся
+        return None
+
+
+#: За сколько дней страница правил показывает, как работает дожим.
+NUDGE_STATS_DAYS = 30
 
 
 #: Напоминания по-человечески. Код события в файле менять нельзя — на него ссылается бот.
 FOLLOWUP_LABELS: dict[str, str] = {
-    "fu_soft": "Клиент замолчал — мягкое напоминание",
-    "fu_value": "Клиент так и не ответил — второе напоминание",
+    "fu_soft": "«Остались вопросы?»",
+    "fu_value": "Приглашение на бесплатное пробное",
+    "fu_doubt": "Ответ на сомнения",
+    "fu_last": "Последнее: «больше не беспокою»",
     "trial_reminder_morning": "Утром в день пробного",
     "trial_reminder_2h": "Перед пробным занятием",
     "no_show": "После пропущенного пробного",
@@ -522,6 +675,35 @@ def _read_followups(form: Any, rules: Any) -> None:
         rule["only_work_hours"] = flag(form, f"fu::{event}::only_work_hours")
         if "at_local_time" in rule or text(form, f"fu::{event}::at_local_time"):
             rule["at_local_time"] = opt_text(form, f"fu::{event}::at_local_time")
+        if event in {kind.value for kind in NUDGE_CHAIN}:
+            # Ключ пишется, только если значение отличается от того, что действует: файл
+            # остаётся таким, каким его знает выпуск, и слияние не видит ложных правок.
+            goodbye = flag(form, f"fu::{event}::after_goodbye")
+            if goodbye != bool(rule.get("after_goodbye", False)):
+                rule["after_goodbye"] = goodbye
+
+
+def _read_followup_texts(form: Any, rules: Any, phrases: Any) -> bool:
+    """Тексты напоминаний из таблицы правил — в ``i18n.yaml``. ``True`` — что-то поменялось."""
+    strings = phrases.setdefault("strings", {})
+    changed = False
+    for rule in rules:
+        event, key = str(rule.get("event")), str(rule.get("template_id") or "")
+        if not key:
+            continue
+        for lang in ("ru", "kk"):
+            field = f"fu::{event}::text_{lang}"
+            if field not in form:
+                continue
+            value = multiline(form, field) or None
+            entry = strings.get(key)
+            if value == ((entry.get(lang) if entry is not None else None) or None):
+                continue
+            if entry is None:
+                entry = strings[key] = {}
+            entry[lang] = value
+            changed = True
+    return changed
 
 
 @bp.route("/texts", methods=["GET", "POST"])
@@ -543,7 +725,7 @@ def texts() -> Any:
                 field = f"s::{key}::{lang}"
                 if field not in request.form:
                     continue
-                value = text(request.form, field)
+                value = multiline(request.form, field)
                 current = strings[key].get(lang)
                 if value != (current or ""):
                     strings[key][lang] = value or None

@@ -508,7 +508,11 @@ async def test_a_retry_in_progress_is_not_a_failure(deps) -> None:
     assert (await _row(deps, contact)).status == "sent"
 
 
-async def test_one_reminder_then_no_answer(deps, owner) -> None:
+async def test_one_reminder_then_touches(deps, owner) -> None:
+    """Одно напоминание; молчит и после него — касания (26.11.2026), а не «не ответил».
+
+    Сроки касаний считаются от напоминания — нашего последнего сообщения без ответа.
+    """
     policy = deps.kb().policies.campaign
     sent_at = NOW - timedelta(days=policy.remind_after_days, minutes=5)
     contact, conv_id = await _sent(deps, sent_at=sent_at)
@@ -527,16 +531,19 @@ async def test_one_reminder_then_no_answer(deps, owner) -> None:
     later = NOW + timedelta(days=policy.give_up_after_days, minutes=1)
     await _track(deps, now=later)
     row = await _row(deps, contact)
-    assert row.status == "no_answer"
+    assert row.status == "winback" and "первое касание" in row.status_reason
+    assert campaign._aware(row.winback_since) == NOW and row.winback_step == 0
 
 
 async def test_a_late_reply_after_no_answer_still_counts(deps) -> None:
+    """«Не ответил» до касаний уходит в касания от своего сообщения — и поздний ответ засчитывается."""
     contact, conv_id = await _sent(deps, sent_at=NOW - timedelta(days=12))
     async with deps.sessionmaker() as session:
         await session.execute(sa.update(CampaignContact).values(status="no_answer"))
         await session.commit()
     await _track(deps, now=NOW)
-    assert (await _row(deps, contact)).status == "no_answer"
+    row = await _row(deps, contact)
+    assert row.status == "winback" and campaign._aware(row.winback_since) == NOW - timedelta(days=12)
 
     await _set_conv(deps, conv_id, last_inbound_at=NOW - timedelta(hours=1))
     await _track(deps, now=NOW)
@@ -1023,17 +1030,23 @@ async def test_a_dot_before_the_first_message_opens_the_chat_and_keeps_the_conta
     assert model_turns == ["Здравствуйте! Подобрать зал?"]
 
 
-async def test_a_real_message_from_the_bot_number_still_means_a_human_is_talking(deps) -> None:
-    """Открытие чата — только сообщение целиком: точка в конце фразы человека — не оно."""
+async def test_a_real_message_from_the_bot_number_starts_the_round_instead_of_a_takeover(deps) -> None:
+    """Владелец 26.11.2026: «менеджер сама напишет каждому стартовое сообщение, дальше бот».
+
+    Раньше любое сообщение с номера бота значило «человек в разговоре»: пауза, контакт на
+    проверку. Клиенту из списка, который молчит, оно теперь — первое сообщение круга: без
+    паузы, а своё сообщение рассылка уже не отправит.
+    """
     contact = await _contact(deps)
 
     decisions = await _from_bot_number(deps, "hello-1", "Добрый день.")
-    assert [d.reason for d in decisions] == ["operator_entered"]
-    assert await _paused(deps) is True
+    assert [d.reason for d in decisions] == ["campaign_manual_start"]
+    assert await _paused(deps) is False
 
+    row = await _row(deps, contact)
+    assert row.status == "sent" and row.started_by == "manager" and row.approved_text == "Добрый день."
     assert await campaign.send_first(deps, contact.hex, now=NOW, kb=deps.kb(), settings=deps.settings,
                                      silent=frozenset()) is False
-    assert (await _row(deps, contact)).status == "needs_check"
     assert await _outbox(deps) == []
 
 

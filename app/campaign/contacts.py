@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
@@ -29,10 +30,12 @@ __all__ = [
     "CampaignStatus",
     "Decision",
     "IN_PLAY",
+    "MANUAL_STARTABLE",
     "Progress",
     "apply_outcome",
     "apply_result",
     "initial_decision",
+    "next_touch_at",
     "progress",
     "reconcile",
     "segment_for",
@@ -44,8 +47,11 @@ class CampaignStatus(str, Enum):
     """Где контакт в работе.
 
     Путь: проверка → можно писать → черновик (пишет бот) → одобрен (человеком) →
-    отправлено → ответил → записался → купил. В сторону: отказ, не ответил, стоп,
-    не доставлено, не пишем.
+    отправлено → ответил → записался → купил. Первое сообщение может написать и
+    администратор сама, с номера бота: тогда сразу «отправлено». Молчит после сообщения
+    и напоминания — «касания»: бот пишет снова через месяц, три и полгода (сроки —
+    ``policies.campaign.winback_days``). Туда же попадает и тот, кто не ответил на дожим
+    бота. В сторону: отказ, не ответил (касания кончились), стоп, не доставлено, не пишем.
     """
 
     NEEDS_CHECK = "needs_check"
@@ -61,6 +67,8 @@ class CampaignStatus(str, Enum):
     OPTED_OUT = "opted_out"
     UNDELIVERED = "undelivered"
     EXCLUDED = "excluded"
+    #: Молчит — ждёт следующего касания (через месяц, три, полгода).
+    WINBACK = "winback"
 
 
 class CampaignSegment(str, Enum):
@@ -81,6 +89,7 @@ class CampaignSegment(str, Enum):
     NOT_CLIENT = "not_client"          # не клиентский диалог
     UNCLEAR = "unclear"                # разбор не понял переписку: голосовые, вложения
     UNKNOWN = "unknown"                # этап, которого разбор не знал
+    AFTER_NUDGES = "after_nudges"      # писал боту и не ответил ни на один шаг дожима
 
 
 class CampaignOutcome(str, Enum):
@@ -115,13 +124,20 @@ _SETTLED: Final[frozenset[CampaignStatus]] = frozenset(
         CampaignStatus.OPTED_OUT,
         CampaignStatus.UNDELIVERED,
         CampaignStatus.EXCLUDED,
+        CampaignStatus.WINBACK,
     }
 )
 
 #: Сообщение ушло, а разговор ещё может сдвинуть статус: ответ, запись, покупка, стоп.
 #: «Не ответил» — тоже: родитель, ответивший через две недели, ответил на рассылку.
 IN_PLAY: Final[frozenset[CampaignStatus]] = frozenset(
-    {CampaignStatus.SENT, CampaignStatus.REPLIED, CampaignStatus.BOOKED, CampaignStatus.NO_ANSWER}
+    {
+        CampaignStatus.SENT,
+        CampaignStatus.REPLIED,
+        CampaignStatus.BOOKED,
+        CampaignStatus.NO_ANSWER,
+        CampaignStatus.WINBACK,
+    }
 )
 
 #: Откуда человек может отметить итог: и после тишины, и после недоставки — он мог
@@ -135,6 +151,24 @@ _RESULT_FROM: Final[frozenset[CampaignStatus]] = frozenset(
         CampaignStatus.DECLINED,
         CampaignStatus.NO_ANSWER,
         CampaignStatus.UNDELIVERED,
+        CampaignStatus.WINBACK,
+    }
+)
+
+#: Откуда первое сообщение администратора с номера бота начинает круг возврата, а не
+#: значит «человек вошёл в разговор» (владелец, 26.11.2026): клиенту ещё не писали,
+#: писали и он молчит, или сообщение не дошло. Ответил, записался, купил, отказался,
+#: «не пишем», стоп — там её сообщение значит то же, что и раньше.
+MANUAL_STARTABLE: Final[frozenset[CampaignStatus]] = frozenset(
+    {
+        CampaignStatus.NEEDS_CHECK,
+        CampaignStatus.READY,
+        CampaignStatus.DRAFT,
+        CampaignStatus.APPROVED,
+        CampaignStatus.UNDELIVERED,
+        CampaignStatus.SENT,
+        CampaignStatus.NO_ANSWER,
+        CampaignStatus.WINBACK,
     }
 )
 
@@ -364,6 +398,22 @@ class Progress:
     remind: bool = False
     #: Когда клиент ответил впервые после сообщения — для воронки.
     replied_at: datetime | None = None
+    #: Контакт уходит в касания: с этого момента считаются сроки (последнее наше
+    #: сообщение без ответа).
+    winback_since: datetime | None = None
+
+
+def next_touch_at(since: datetime | None, step: int | None, days: Sequence[float]) -> datetime | None:
+    """Когда следующее касание. ``None`` — касаний не осталось (или отсчёт не начат).
+
+    Сроки считаются от одной точки — последнего нашего сообщения без ответа, — а не от
+    прошлого касания: «через месяц, через три месяца и через полгода» владелец назвал
+    от того момента, как клиент замолчал (26.11.2026).
+    """
+    done = int(step or 0)
+    if since is None or done < 0 or done >= len(days):
+        return None
+    return since + timedelta(days=float(days[done]))
 
 
 def progress(
@@ -378,6 +428,11 @@ def progress(
     undelivered: str | None,
     remind_after: timedelta,
     give_up_after: timedelta,
+    winback_days: Sequence[float] = (),
+    winback_since: datetime | None = None,
+    winback_step: int | None = None,
+    winback_last_at: datetime | None = None,
+    touch_undelivered: str | None = None,
 ) -> Progress:
     """Статус после сообщения — по переписке, которую дальше ведёт сам бот.
 
@@ -385,18 +440,27 @@ def progress(
     Запись засчитывается, только если пробное позже сообщения: старая запись, о которой
     человек знал, проверяя контакт, — не результат рассылки. Покупка до сообщения
     сюда не доходит: такой контакт сверка исключила бы ещё до отправки.
+
+    Молчание после сообщения и напоминания — не конец: контакт уходит в касания
+    (``winback_days`` — через сколько дней от последнего нашего сообщения писать снова).
+    Касания кончились, а клиент так и не ответил, — «не ответил». Пустой ``winback_days``
+    — касаний нет, как было до 26.11.2026.
     """
-    if status not in IN_PLAY or sent_at is None:
+    if status not in IN_PLAY:
+        return Progress()
+    # С какого момента ждём ответа: первое сообщение — или вход в касания.
+    anchor = winback_since if status is CampaignStatus.WINBACK else sent_at
+    if anchor is None:
         return Progress()
     inbound = facts.last_inbound_at
-    replied_at = inbound if inbound is not None and inbound > sent_at else None
+    replied_at = inbound if inbound is not None and inbound > anchor else None
     if facts.stop_word:
         return Progress(Decision(CampaignStatus.OPTED_OUT, segment, "Попросил больше не писать"), replied_at=replied_at)
     if facts.lead_status == "converted":
         return Progress(Decision(CampaignStatus.BOUGHT, segment, "Купил абонемент — отметка в боте"), replied_at=replied_at)
     if status is CampaignStatus.BOOKED:
         return Progress(replied_at=replied_at)
-    if facts.lead_status == "trial_booked" and facts.trial_at is not None and facts.trial_at > sent_at:
+    if facts.lead_status == "trial_booked" and facts.trial_at is not None and facts.trial_at > anchor:
         return Progress(
             Decision(CampaignStatus.BOOKED, segment, f"Записался на пробное {_local_day(facts.trial_at)}"),
             replied_at=replied_at,
@@ -404,8 +468,25 @@ def progress(
     if status is CampaignStatus.REPLIED:
         return Progress()
     if replied_at is not None:
-        return Progress(Decision(CampaignStatus.REPLIED, segment, "Ответил — разговор ведёт бот"), replied_at=replied_at)
+        done = int(winback_step or 0) if status is CampaignStatus.WINBACK else 0
+        reason = f"Ответил после касания {done} — разговор ведёт бот" if done else "Ответил — разговор ведёт бот"
+        return Progress(Decision(CampaignStatus.REPLIED, segment, reason), replied_at=replied_at)
+    if status is CampaignStatus.WINBACK:
+        if facts.lead_status == "not_target":
+            return Progress(Decision(CampaignStatus.EXCLUDED, segment, "По заявке в боте — не целевой, касаний не будет"))
+        if touch_undelivered:
+            return Progress(Decision(CampaignStatus.UNDELIVERED, segment, touch_undelivered))
+        if next_touch_at(winback_since, winback_step, winback_days) is not None:
+            return Progress()
+        last = winback_last_at or winback_since
+        if winback_since is not None and last is not None and now - last >= give_up_after:
+            return Progress(Decision(CampaignStatus.NO_ANSWER, segment, "Не ответил ни на одно касание"))
+        return Progress()
     if status is CampaignStatus.NO_ANSWER:
+        if winback_step is None and winback_days:
+            # «Не ответил» до касаний (рассылка до 26.11.2026): отсчёт — от последнего
+            # нашего сообщения, напоминания или первого.
+            return _to_winback(segment, reminder_sent_at or sent_at, winback_days)
         return Progress()
     if undelivered:
         return Progress(Decision(CampaignStatus.UNDELIVERED, segment, undelivered))
@@ -413,11 +494,27 @@ def progress(
         if now - sent_at >= remind_after + give_up_after:
             # Напоминание так и не ушло (рассылку выключали, бот молчал): спустя такой срок
             # «напомню о себе» читалось бы как новая рассылка, а не как одно напоминание.
-            return Progress(Decision(CampaignStatus.NO_ANSWER, segment, "Не ответил на сообщение"))
+            return _give_up(segment, sent_at, winback_days, "Не ответил на сообщение")
         return Progress(remind=delivered and now - sent_at >= remind_after)
     if now - reminder_sent_at >= give_up_after:
-        return Progress(Decision(CampaignStatus.NO_ANSWER, segment, "Не ответил ни на сообщение, ни на напоминание"))
+        return _give_up(segment, reminder_sent_at, winback_days, "Не ответил ни на сообщение, ни на напоминание")
     return Progress()
+
+
+def _give_up(segment: CampaignSegment, since: datetime, days: Sequence[float], reason: str) -> Progress:
+    """Молчит после сообщения и напоминания: касания, если они есть, иначе «не ответил»."""
+    if days:
+        return _to_winback(segment, since, days)
+    return Progress(Decision(CampaignStatus.NO_ANSWER, segment, reason))
+
+
+def _to_winback(segment: CampaignSegment, since: datetime, days: Sequence[float]) -> Progress:
+    first = next_touch_at(since, 0, days)
+    when = f" — первое касание {_local_day(first)}" if first is not None else ""
+    return Progress(
+        Decision(CampaignStatus.WINBACK, segment, f"Не ответил{when}"),
+        winback_since=since,
+    )
 
 
 def apply_result(result: CampaignResult, status: CampaignStatus, segment: CampaignSegment) -> Decision | None:

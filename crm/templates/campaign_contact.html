@@ -4,7 +4,51 @@
 <h1 class="page-title">{{ contact.parent_name or contact.wa_name or 'Без имени' }}</h1>
 <p class="page-note">{{ contact.phone }} · {{ segment_titles.get(contact.segment, contact.segment) }} ·
   <span class="tag {{ status_tones.get(contact.status, 'warn') }}">{{ status_titles.get(contact.status, contact.status) }}</span>
-  · <a href="{{ url_for('campaign.index', tab=tab) }}">к списку</a></p>
+  {% if contact.started_by %}· {{ started_titles.get(contact.started_by, contact.started_by) }}{% endif %}
+  · <a href="{{ url_for('campaign.index') }}#{{ tab }}">к списку</a></p>
+
+{% if contact.status in startable %}
+{% set text = prefill or contact.message or '' %}
+<div class="card inline">
+  <a class="btn wa" href="{{ whatsapp_web }}?phone={{ contact.chat_id | urlencode }}{% if text and contact.status not in ('sent', 'winback', 'no_answer') %}&amp;text={{ text | urlencode }}{% endif %}"
+     target="whatsapp-web" referrerpolicy="no-referrer">Написать самой в WhatsApp Web ↗</a>
+  <span class="mini">Откроется WhatsApp Web{% if text and contact.status not in ('sent', 'winback', 'no_answer') %} с готовым текстом{% endif %} — поправьте
+    и отправьте с <b>номера бота</b>. Бот увидит сообщение, своё не отправит и дальше поведёт разговор сам: ответит клиенту,
+    а если тот промолчит — напомнит и напишет снова через месяц, три и полгода.</span>
+</div>
+{% else %}
+<div class="card inline">
+  <a class="btn wa" href="{{ whatsapp_web }}?phone={{ contact.chat_id | urlencode }}" target="whatsapp-web"
+     referrerpolicy="no-referrer">Открыть чат в WhatsApp Web ↗</a>
+  <span class="mini">Чат на номере бота. {% if contact.status in ('replied', 'booked', 'bought', 'declined') %}Разговор ведёт бот: если напишете сами, он поймёт, что вы в разговоре, и замолчит.{% else %}Этому клиенту бот сам не пишет; если напишете вы — бот замолчит в этом чате, как с любым администратором.{% endif %}</span>
+</div>
+{% endif %}
+
+{% if touch %}
+<div class="card">
+  <h2>Касания</h2>
+  <p>{{ contact.status_reason or '' }}</p>
+  <p class="mini">Ушло {{ touch.done }} из {{ touch.total }}{% if contact.winback_last_at %}, последнее — {{ contact.winback_last_at | dt }}{% endif %}.
+    {% if touch.next_at %}Следующее — {{ touch.next_at | dt('%d.%m.%Y') }}{% if touch.due %} (пора: уйдёт в часы рассылки, по очереди){% endif %}.{% else %}Касаний больше нет — ждём ответа.{% endif %}
+    Сроки считаются от {{ contact.winback_since | dt('%d.%m.%Y') }} — нашего последнего сообщения без ответа:
+    {% for d in winback_days %}{{ d | int }}{{ ', ' if not loop.last }}{% endfor %} дней. Ответит — касания кончатся, разговор поведёт бот.</p>
+  <div class="actions">
+    <form method="post" action="{{ url_for('campaign.stop', contact_id=contact.id) }}" class="inline">
+      <input type="hidden" name="back" value="contact">
+      <button class="btn" type="submit">Больше не писать</button>
+    </form>
+  </div>
+  <form method="post" action="{{ url_for('campaign.result', contact_id=contact.id) }}">
+    <input type="hidden" name="back" value="contact">
+    <div class="field"><label>Заметка (необязательно)</label><input type="text" name="note" maxlength="300" placeholder="например: записали по телефону на 02.12"></div>
+    <div class="actions">
+      {% for value, title in result_titles.items() %}
+        <button class="btn {{ 'primary' if value == 'bought' }}" type="submit" name="result" value="{{ value }}">{{ title }}</button>
+      {% endfor %}
+    </div>
+  </form>
+</div>
+{% endif %}
 
 <div class="grid cols-2">
   <div class="card">
@@ -54,7 +98,7 @@
       </form>
     {% elif contact.sent_at %}
       <p style="white-space:pre-wrap">{{ contact.approved_text }}</p>
-      <p class="mini">Отправлено {{ contact.sent_at | dt }}{% if contact.reminder_sent_at %}, напомнили {{ contact.reminder_sent_at | dt }}{% endif %}{% if contact.replied_at %}, ответил {{ contact.replied_at | dt }}{% endif %}.
+      <p class="mini">{{ 'Написала администратор' if contact.started_by == 'manager' else 'Отправлено' }} {{ contact.sent_at | dt }}{% if contact.reminder_sent_at %}, напомнили {{ contact.reminder_sent_at | dt }}{% endif %}{% if contact.replied_at %}, ответил {{ contact.replied_at | dt }}{% endif %}.
         {% if contact.status_reason %}<b>{{ contact.status_reason }}</b>{% endif %}</p>
       {% if contact.delivery_error %}<p class="mini">Ответ Wazzup: {{ contact.delivery_error }}</p>{% endif %}
       {% if contact.status == 'undelivered' %}
@@ -64,7 +108,7 @@
         <span class="mini">Сначала напишите клиенту с номера бота хотя бы «.» — бот сам вернётся в диалог.</span>
       </form>
       {% endif %}
-      {% if contact.status != 'opted_out' %}
+      {% if contact.status not in ('opted_out', 'winback') %}
       <form method="post" action="{{ url_for('campaign.result', contact_id=contact.id) }}">
         <input type="hidden" name="back" value="contact">
         <div class="field"><label>Заметка (необязательно)</label><input type="text" name="note" maxlength="300" placeholder="например: пришли 30.10, оплатили абонемент"></div>
@@ -76,9 +120,20 @@
       </form>
       <p class="mini">Ответ, запись и покупку бот отмечает сам по переписке. Кнопки — для того, что случилось без него:
         записали по телефону, оплатили в зале.</p>
+      {% if contact.status in ('sent', 'no_answer', 'undelivered') %}
+      <form method="post" action="{{ url_for('campaign.stop', contact_id=contact.id) }}" class="inline">
+        <input type="hidden" name="back" value="contact">
+        <button class="btn small" type="submit">Больше не писать</button>
+        <span class="mini">ни напоминания, ни касаний; если клиент напишет сам — бот ответит</span>
+      </form>
       {% endif %}
+      {% endif %}
+    {% elif contact.started_by == 'nudges' %}
+      <p class="mini">Первого сообщения рассылки не было: клиент писал боту сам, не записался и не ответил на дожим —
+        поэтому бот пишет ему касания. Вся переписка — по ссылке «Переписка с ботом».</p>
     {% else %}
-      <p class="mini">Черновик появится, когда контакт отметят «Писать можно» (или «Был, не купил», «Не пришёл»).</p>
+      <p class="mini">Черновик появится, когда контакт отметят «Писать можно» (или «Был, не купил», «Не пришёл»).
+        {% if contact.status in startable %}Или напишите клиенту сами — кнопка «Написать самой в WhatsApp Web ↗» выше.{% endif %}</p>
     {% endif %}
   </div>
 

@@ -1,16 +1,22 @@
 """Рассылка «Возврат клиентов»: черновики, отправка и статусы по переписке.
 
-Одно периодическое задание раз в минуту, три шага, каждый со своей страховкой — сбой
+Одно периодическое задание раз в минуту, четыре шага, каждый со своей страховкой — сбой
 одного не останавливает другие и никогда не доходит до ответов клиентам:
 
+0. **Сбор**: кто писал боту и не ответил ни на один шаг дожима, попадает в список сам —
+   сразу в касания (владелец, 26.11.2026).
 1. **Статусы** тех, кому уже написали: ответил, записался, купил, стоп, не доставлено,
-   пора напоминание, не ответил. Читаются из базы самого бота — ответ клиента ведёт
-   обычный разговор, отдельной отметки он не ждёт.
+   пора напоминание, молчит — в касания, касания кончились — не ответил. Читаются из
+   базы самого бота — ответ клиента ведёт обычный разговор, отдельной отметки он не ждёт.
 2. **Черновики** для «можно писать»: модель делает шаблон базы знаний личным по итогу
    прошлой переписки и проходит проверку фактов; не прошла или недоступна — шаблон.
-3. **Отправка** — не больше одного сообщения за проход и только одобренного человеком:
-   при включённых боте и рассылке, в часы рассылки, в пределах дневного лимита, с
+3. **Отправка** — не больше одного сообщения за проход: напоминание или касание (галочка
+   «Бот сам ведёт возврат»), иначе первое сообщение, одобренное человеком (галочка
+   «Рассылка»). При включённом боте, в часы рассылки, в пределах дневного лимита, с
    паузой после предыдущего, и после последней сверки с базой бота.
+
+Первое сообщение может написать и администратор сама, с номера бота: такое эхо не ставит
+боту паузу, а начинает круг (``app.campaign.manual``, его зовёт приём эха в конвейере).
 
 Сообщение уходит той же очередью, что и ответы бота (outbox → Wazzup), поэтому эхо не
 принимается за администратора, а текст виден в переписке CRM. В историю модели оно
@@ -37,6 +43,7 @@ from app.campaign.contacts import (
     CampaignSegment,
     CampaignStatus,
     Decision,
+    next_touch_at,
     progress,
     send_check,
 )
@@ -54,15 +61,18 @@ from app.campaign.messages import (
     reminder_message_id,
     reminder_text,
     template_body,
+    touch_message_id,
+    touch_text,
     validate_draft,
 )
 from app.channels.errors import BAD_CONTACT_CODES, CHANNEL_CODES, SPAM_CODES, normalize_code
 from app.core import ignore_list
 from app.logging_conf import get_logger
 from app.observability import metrics
-from app.storage.models import CampaignContact, Conversation, OutboxMessage, utcnow
+from app.storage.models import CampaignContact, Conversation, FollowupTask, Lead, OutboxMessage, utcnow
 from app.types import (
     ChannelKind,
+    FollowupKind,
     InboundMessage,
     Language,
     LLMRequest,
@@ -107,6 +117,31 @@ _TRACKED: Final[tuple[str, ...]] = tuple(sorted(status.value for status in IN_PL
 SOURCE_MODEL: Final[str] = "model"
 SOURCE_TEMPLATE: Final[str] = "template"
 
+#: Кто начал круг (``CampaignContact.started_by``).
+STARTED_BY_BOT: Final[str] = "bot"
+STARTED_BY_MANAGER: Final[str] = "manager"
+STARTED_BY_NUDGES: Final[str] = "nudges"
+
+#: Откуда клиент, не ответивший на дожим, снова попадает в касания: из любого статуса,
+#: где он не закрыт. Купил, записан, отказался, «не пишем», стоп — решение уже есть.
+_REENTER: Final[frozenset[str]] = frozenset(
+    status.value
+    for status in (
+        CampaignStatus.NEEDS_CHECK,
+        CampaignStatus.READY,
+        CampaignStatus.DRAFT,
+        CampaignStatus.APPROVED,
+        CampaignStatus.SENT,
+        CampaignStatus.REPLIED,
+        CampaignStatus.NO_ANSWER,
+        CampaignStatus.WINBACK,
+        CampaignStatus.UNDELIVERED,
+    )
+)
+
+#: Заявка, после которой дожимать и касаться нечего.
+_LEAD_DONE: Final[frozenset[str]] = frozenset({"trial_booked", "converted", "not_target"})
+
 
 # --------------------------------------------------------------------------- #
 # Задание
@@ -128,6 +163,10 @@ async def campaign_cron(ctx: dict[str, Any]) -> None:
         due: list[str] = []
         if policy is not None:
             try:
+                await collect(deps, now=now, policy=policy, kb=kb, silent=silent)
+            except Exception as exc:  # noqa: BLE001 - сбор подождёт следующего прохода
+                log.warning("campaign_collect_failed", error=type(exc).__name__)
+            try:
                 due = await track(deps, now=now, policy=policy, silent=silent)
             except Exception as exc:  # noqa: BLE001 - статусы подождут следующего прохода
                 log.warning("campaign_track_failed", error=type(exc).__name__)
@@ -147,7 +186,8 @@ async def campaign_cron(ctx: dict[str, Any]) -> None:
 
 
 async def _has_work(deps: Any) -> bool:
-    """Есть ли кому писать черновик, отправлять или вести статус. Пустой список — ноль запросов дальше."""
+    """Есть ли кому писать черновик, отправлять, вести статус — или кого собрать после
+    дожима. Пустой список и ни одного последнего шага дожима — ноль запросов дальше."""
     async with deps.sessionmaker() as session:
         try:
             found = (
@@ -161,10 +201,153 @@ async def _has_work(deps: Any) -> bool:
                     .limit(1)
                 )
             ).first()
+            if found is None:
+                found = (
+                    await session.execute(
+                        sa.select(FollowupTask.id)
+                        .where(FollowupTask.kind == FollowupKind.FU_LAST.value, FollowupTask.state == "sent")
+                        .limit(1)
+                    )
+                ).first()
         except Exception as exc:  # noqa: BLE001 - таблицы ещё нет: запуск без create_all
             log.debug("campaign_table_unavailable", error=type(exc).__name__)
             return False
     return found is not None
+
+
+# --------------------------------------------------------------------------- #
+# 0. Сбор после дожима
+# --------------------------------------------------------------------------- #
+async def collect(deps: Any, *, now: datetime, policy: Any, kb: Any, silent: frozenset[str]) -> int:
+    """Кто не ответил на последний шаг дожима — в «Возврат клиентов», в касания.
+
+    Владелец 26.11.2026: «вне зависимости от того по какой причине клиент не вышел на
+    связь… если на последний дожим так и не ответил клиент, мы его помещаем во вкладку
+    возврат клиентов». Не сразу, а через ``winback_wait_hours``: ответ на «больше не
+    беспокою» в тот же вечер — ещё обычный разговор. Сроки касаний считаются от самого
+    последнего шага дожима — нашего последнего сообщения без ответа.
+
+    Повторный проход ничего не дублирует: у собранного ``winback_since`` уже равен
+    моменту этого шага. Клиент, ответивший и снова прошедший дожим, — новый круг.
+    Возвращает, сколько контактов добавлено или вернулось в касания.
+    """
+    days = list(policy.winback_days)
+    if not days:
+        return 0
+    newest = now - timedelta(hours=float(policy.winback_wait_hours))
+    # Старше самого дальнего касания искать незачем: все сроки для него уже прошли бы.
+    oldest = now - timedelta(days=float(max(days)))
+    changed = 0
+    async with deps.sessionmaker() as session:
+        lasts = (
+            await session.execute(
+                sa.select(FollowupTask.conversation_id, sa.func.max(FollowupTask.run_at))
+                .where(
+                    FollowupTask.kind == FollowupKind.FU_LAST.value,
+                    FollowupTask.state == "sent",
+                    FollowupTask.run_at <= newest,
+                    FollowupTask.run_at >= oldest,
+                )
+                .group_by(FollowupTask.conversation_id)
+            )
+        ).all()
+        for conv_id, last_raw in lasts:
+            last_at = _aware(_ts(last_raw))
+            if last_at is None:
+                continue
+            conv = await session.get(Conversation, conv_id)
+            if conv is None or conv.chat_type != ChannelKind.WHATSAPP.value or conv.followup_blocked:
+                continue
+            inbound = _aware(conv.last_inbound_at)
+            if inbound is not None and inbound > last_at:
+                continue  # ответил после дожима — разговор, а не возврат
+            if ignore_list.is_ignored(silent, chat_id=conv.chat_id, phone=conv.phone_e164):
+                continue
+            lead = (
+                await session.execute(
+                    sa.select(Lead).where(Lead.conversation_id == conv.id).order_by(Lead.updated_at.desc()).limit(1)
+                )
+            ).scalar_one_or_none()
+            if lead is not None and lead.status in _LEAD_DONE:
+                continue
+            changed += await _enter_winback(session, conv, lead, last_at=last_at, now=now, kb=kb, days=days,
+                                            tz_name=deps.settings.timezone)
+        await session.commit()
+    if changed:
+        log.info("campaign_collected_after_nudges", count=changed)
+    return changed
+
+
+async def _enter_winback(
+    session: AsyncSession, conv: Conversation, lead: Lead | None, *, last_at: datetime, now: datetime, kb: Any,
+    days: list[float], tz_name: str,
+) -> int:
+    """Заводит или возвращает в касания контакт этого диалога. ``1`` — что-то изменилось."""
+    key = ignore_list.tail(conv.chat_id)
+    if not key:
+        return 0
+    existing = next(
+        (
+            row
+            for row in (
+                await session.execute(sa.select(CampaignContact).where(CampaignContact.chat_id.like(f"%{key}")))
+            ).scalars()
+            if ignore_list.tail(row.chat_id) == key
+        ),
+        None,
+    )
+    first = next_touch_at(last_at, 0, days)
+    reason = "Не ответил на дожим бота" + (f" — первое касание {_day(first, tz_name)}" if first else "")
+    cadence = {
+        "status": CampaignStatus.WINBACK.value,
+        "status_reason": reason,
+        "started_by": STARTED_BY_NUDGES,
+        "winback_since": last_at,
+        "winback_step": 0,
+        "winback_last_at": None,
+        "conversation_id": conv.id.hex,
+        "updated_at": now,
+    }
+    if existing is not None:
+        since = _aware(existing.winback_since)
+        if existing.status not in _REENTER or (since is not None and since >= last_at):
+            return 0
+        result = await session.execute(
+            sa.update(CampaignContact)
+            .where(CampaignContact.id == existing.id, CampaignContact.status == existing.status)
+            .values(**cadence)
+        )
+        return int(result.rowcount or 0)
+    session.add(
+        CampaignContact(
+            chat_id=conv.chat_id,
+            channel=ChannelKind.WHATSAPP.value,
+            wa_name=conv.contact_name,
+            parent_name=getattr(lead, "parent_name", None),
+            child_name=getattr(lead, "child_name", None) or None,
+            segment=CampaignSegment.AFTER_NUDGES.value,
+            summary=_nudges_summary(lead, kb),
+            last_contact_at=_aware(conv.last_inbound_at),
+            check_required=False,
+            created_at=now,
+            **cadence,
+        )
+    )
+    return 1
+
+
+def _nudges_summary(lead: Lead | None, kb: Any) -> str:
+    """Итог для карточки и для заметки модели: что известно из заявки бота."""
+    parts: list[str] = []
+    age = getattr(lead, "child_age", None)
+    if age:
+        parts.append(f"ребёнку {age} лет")
+    gym = kb.gym(getattr(lead, "gym_id", None) or "") if kb is not None else None
+    title = gym.title.get(Language.RU) if gym is not None else None
+    if title:
+        parts.append(f"зал «{title}»")
+    known = f": {', '.join(parts)}" if parts else ""
+    return f"Писал боту{known}. На дожим (четыре напоминания) не ответил."
 
 
 # --------------------------------------------------------------------------- #
@@ -186,6 +369,8 @@ async def track(deps: Any, *, now: datetime, policy: Any, silent: frozenset[str]
         facts = await _bot_facts(session, now)
         ids = [first_message_id(row.id.hex, row.send_attempt) for row in rows]
         ids += [reminder_message_id(row.id.hex) for row in rows if row.reminder_sent_at is not None]
+        touches = {row.id: _last_touch_id(row) for row in rows}
+        ids += [touch for touch in touches.values() if touch is not None]
         deliveries = await _deliveries(session, ids)
         # Спам — по любому сообщению рассылки, и первому, и напоминанию, но только свежий.
         spam = any(
@@ -195,7 +380,17 @@ async def track(deps: Any, *, now: datetime, policy: Any, silent: frozenset[str]
         streak = await _failure_streak(session, now=now, size=int(policy.stop_after_failures))
         for row in rows:
             known = facts_for(facts, row.chat_id, silent=silent)
-            state, reason, _, _ = deliveries.get(first_message_id(row.id.hex, row.send_attempt), (None, None, "", None))
+            if row.started_by in (STARTED_BY_MANAGER, STARTED_BY_NUDGES):
+                # Первое сообщение круга ушло не очередью бота: его написала администратор
+                # (эхо — уже доставка) или круг начат дожимом. Прежняя попытка рассылки,
+                # недоставленная, к нему отношения не имеет.
+                state, reason = OutboxState.SENT.value, None
+            else:
+                state, reason, _, _ = deliveries.get(
+                    first_message_id(row.id.hex, row.send_attempt), (None, None, "", None)
+                )
+            touch_id = touches.get(row.id)
+            touch_reason = deliveries.get(touch_id, (None, None, "", None))[1] if touch_id is not None else None
             step = progress(
                 _status(row.status),
                 _segment(row.segment),
@@ -207,12 +402,19 @@ async def track(deps: Any, *, now: datetime, policy: Any, silent: frozenset[str]
                 undelivered=reason,
                 remind_after=timedelta(days=float(policy.remind_after_days)),
                 give_up_after=timedelta(days=float(policy.give_up_after_days)),
+                winback_days=list(policy.winback_days),
+                winback_since=_aware(row.winback_since),
+                winback_step=row.winback_step,
+                winback_last_at=_aware(row.winback_last_at),
+                touch_undelivered=touch_reason,
             )
             values: dict[str, Any] = {}
             if step.replied_at is not None and row.replied_at is None:
                 values["replied_at"] = step.replied_at
             if step.decision is not None:
                 values.update(status=step.decision.status.value, status_reason=step.decision.reason)
+            if step.winback_since is not None:
+                values.update(winback_since=step.winback_since, winback_step=0, winback_last_at=None)
             if values:
                 values["updated_at"] = now
                 await session.execute(
@@ -227,19 +429,30 @@ async def track(deps: Any, *, now: datetime, policy: Any, silent: frozenset[str]
         await _stop_campaign(
             deps,
             "Рассылка «Возврат клиентов» остановлена: WhatsApp пометил её сообщение как спам. "
-            "Ответы клиентам идут как обычно. Прежде чем включать рассылку снова в настройках "
-            "CRM, уменьшите число сообщений в день.",
+            "Остановлены и касания (бот сам больше не пишет никому из списка). Ответы клиентам "
+            "идут как обычно. Прежде чем включать снова в настройках CRM, уменьшите число "
+            "сообщений в день.",
             code="campaign_spam",
         )
     elif streak is not None:
         await _stop_campaign(
             deps,
             f"Рассылка «Возврат клиентов» остановлена: {int(policy.stop_after_failures)} сообщения подряд "
-            f"не доставлены, ответ Wazzup — {streak}. Ответы клиентам идут как обычно. Подробности — "
-            "в CRM, вкладка «Отправлены»; включите рассылку, когда причина устранена.",
+            f"не доставлены, ответ Wazzup — {streak}. Остановлены и касания. Ответы клиентам идут как "
+            "обычно. Подробности — в CRM, вкладки «Отправлены» и «Касания»; включите снова, когда "
+            "причина устранена.",
             code="campaign_failures",
         )
     return due
+
+
+def _last_touch_id(row: CampaignContact) -> UUID | None:
+    """``crm_message_id`` последнего ушедшего касания контакта; ``None`` — касаний не было."""
+    since = _aware(row.winback_since)
+    done = int(row.winback_step or 0)
+    if row.status != CampaignStatus.WINBACK.value or since is None or done < 1:
+        return None
+    return touch_message_id(row.id.hex, done - 1, since)
 
 
 async def _deliveries(
@@ -284,17 +497,40 @@ async def _failure_streak(session: AsyncSession, *, now: datetime, size: int) ->
     """
     if size <= 0:
         return None
-    contacts = (
+    # Первые сообщения бота и касания — всё, что уходит очередью рассылки. Первое
+    # сообщение администратора ушло мимо очереди: о канале бота оно ничего не говорит.
+    firsts = (
         await session.execute(
-            sa.select(CampaignContact.id, CampaignContact.send_attempt)
-            .where(CampaignContact.sent_at.is_not(None))
+            sa.select(CampaignContact.id, CampaignContact.send_attempt, CampaignContact.sent_at)
+            .where(
+                CampaignContact.sent_at.is_not(None),
+                sa.or_(CampaignContact.started_by.is_(None), CampaignContact.started_by == STARTED_BY_BOT),
+            )
             .order_by(CampaignContact.sent_at.desc())
             .limit(size)
         )
     ).all()
-    if len(contacts) < size:
+    touches = (
+        await session.execute(
+            sa.select(
+                CampaignContact.id, CampaignContact.winback_step, CampaignContact.winback_since,
+                CampaignContact.winback_last_at,
+            )
+            .where(CampaignContact.winback_last_at.is_not(None), CampaignContact.winback_step > 0)
+            .order_by(CampaignContact.winback_last_at.desc())
+            .limit(size)
+        )
+    ).all()
+    recent = [(_aware(_ts(at)), first_message_id(cid.hex, attempt)) for cid, attempt, at in firsts]
+    recent += [
+        (_aware(_ts(at)), touch_message_id(cid.hex, int(step) - 1, since))
+        for cid, step, raw_since, at in touches
+        if (since := _aware(_ts(raw_since))) is not None
+    ]
+    recent.sort(key=lambda item: item[0] or now, reverse=True)
+    if len(recent) < size:
         return None
-    found = await _deliveries(session, [first_message_id(contact.hex, attempt) for contact, attempt in contacts])
+    found = await _deliveries(session, [message_id for _, message_id in recent[:size]])
     failed = [
         (code, updated)
         for _, reason, code, updated in found.values()
@@ -327,12 +563,19 @@ async def _stop_campaign(deps: Any, text: str, *, code: str) -> None:
     """
     try:
         from app.admin.admin_store import AdminStore
+        from app.admin.runtime_settings import RuntimeSettings
 
         store = AdminStore(deps.settings.admin_db_path)
         try:
-            if store.get("campaign_enabled") == "off":
+            # Касания уходят тем же номером и тем же темпом, что и рассылка: после спама
+            # останавливается всё, что бот пишет первым по «Возврату клиентов».
+            current = RuntimeSettings.from_values(
+                {key: store.get(key) or "" for key in ("campaign_enabled", "winback_enabled")}
+            )
+            if not (current.campaign_enabled or current.winback_enabled):
                 return
             store.set("campaign_enabled", "off")
+            store.set("winback_enabled", "off")
         finally:
             store.close()
     except Exception as exc:  # noqa: BLE001 - тревога ниже важнее
@@ -519,8 +762,14 @@ async def send(
     silent: frozenset[str],
     due: list[str],
 ) -> bool:
-    """Одно сообщение рассылки, если сейчас можно. ``True`` — сообщение поставлено в очередь."""
-    if not (runtime.bot_enabled and runtime.campaign_enabled):
+    """Одно сообщение рассылки, если сейчас можно. ``True`` — сообщение поставлено в очередь.
+
+    Сначала тем, кому уже написали: напоминание, касание (галочка «Бот сам ведёт возврат»).
+    Потом первое сообщение одобренному (галочка «Рассылка»). Темп у них общий.
+    """
+    first_on = bool(runtime.bot_enabled and runtime.campaign_enabled)
+    after_on = bool(runtime.bot_enabled and getattr(runtime, "winback_enabled", False))
+    if not (first_on or after_on):
         return False
     if not within_hours(now, runtime.campaign_hours, tz_name=settings.timezone):
         return False
@@ -535,9 +784,15 @@ async def send(
     if await _channel_stopped(deps, settings):
         return False
 
-    for contact_id in due:
-        if await send_reminder(deps, contact_id, now=now, kb=kb, silent=silent):
-            return True
+    if after_on:
+        for contact_id in due:
+            if await send_reminder(deps, contact_id, now=now, kb=kb, silent=silent):
+                return True
+        for contact_id in await touches_due(deps, now=now, days=list(policy.winback_days)):
+            if await send_touch(deps, contact_id, now=now, kb=kb, settings=settings, silent=silent):
+                return True
+    if not first_on:
+        return False
     async with deps.sessionmaker() as session:
         candidates = (
             await session.execute(
@@ -724,6 +979,132 @@ async def send_reminder(deps: Any, contact_id: str, *, now: datetime, kb: Any, s
     return True
 
 
+async def touches_due(deps: Any, *, now: datetime, days: list[float]) -> list[str]:
+    """Кому пора касание — по сроку, раньше срок — раньше в очереди. Не больше ``_CANDIDATES``."""
+    if not days:
+        return []
+    async with deps.sessionmaker() as session:
+        rows = (
+            await session.execute(
+                sa.select(CampaignContact.id, CampaignContact.winback_since, CampaignContact.winback_step).where(
+                    CampaignContact.status == CampaignStatus.WINBACK.value,
+                    CampaignContact.winback_since.is_not(None),
+                )
+            )
+        ).all()
+    due: list[tuple[datetime, str]] = []
+    for contact_id, since, step in rows:
+        at = next_touch_at(_aware(_ts(since)), step, days)
+        if at is not None and at <= now:
+            due.append((at, contact_id.hex))
+    return [contact_id for _, contact_id in sorted(due)][:_CANDIDATES]
+
+
+async def send_touch(
+    deps: Any, contact_id: str, *, now: datetime, kb: Any, settings: Any, silent: frozenset[str]
+) -> bool:
+    """Касание тому, кто молчит: через месяц, три, полгода. ``True`` — поставлено в очередь.
+
+    Перед отправкой — та же сверка с базой бота, что и у напоминания: ответил, записался,
+    купил, стоп, сотрудник, администратор в диалоге — не пишем (статус поправит ``track``).
+    Текст — из базы знаний как есть, на языке диалога; в историю модели он ложится, чтобы
+    ответ клиента бот понял.
+    """
+    from app.core import session as conv_session
+    from app.storage import repo_outbox
+
+    days = list(kb.policies.campaign.winback_days)
+    cid = UUID(contact_id)
+    async with deps.sessionmaker() as session:
+        row = await session.get(CampaignContact, cid)
+        if row is None or row.status != CampaignStatus.WINBACK.value:
+            return False
+        since = _aware(row.winback_since)
+        step = int(row.winback_step or 0)
+        due = next_touch_at(since, step, days)
+        if since is None or due is None or due > now:
+            return False
+        known = facts_for(await _bot_facts(session, now), row.chat_id, silent=silent)
+        if known.stop_word or known.human_pause or known.ignored:
+            return False
+        if known.last_inbound_at is not None and known.last_inbound_at > since:
+            return False
+        if known.lead_status in ("converted", "not_target"):
+            return False
+        if known.lead_status == "trial_booked" and known.trial_at is not None and known.trial_at > since:
+            return False
+        conv = await _conversation(session, row, known, settings=settings, kb=kb)
+        if conv is None:
+            await session.rollback()
+            log.warning("campaign_no_whatsapp_channel")
+            return False
+        lang = Language.KK if conv.lang == Language.KK.value else Language.RU
+        text = touch_text(kb, step, lang, await _touch_params(session, conv, kb, lang))
+        if text is None:
+            await session.rollback()
+            log.warning("campaign_no_touch_text", step=step + 1)
+            return False
+        message = OutboundMessage(
+            crm_message_id=touch_message_id(contact_id, step, since),
+            conversation_id=conv.id,
+            channel_id=conv.channel_id,
+            channel=ChannelKind.WHATSAPP,
+            chat_id=conv.chat_id,
+            lang=lang,
+            kind=OutboundKind.CAMPAIGN,
+            text=text,
+        )
+        outbox_id = await repo_outbox.enqueue(session, message)
+        await conv_session.save_turn(session, conv, [{"role": "model", "parts": [{"text": text}]}])
+        following = next_touch_at(since, step + 1, days)
+        reason = f"Касание {step + 1} из {len(days)} ушло {_day(now, settings.timezone)}" + (
+            f" — следующее {_day(following, settings.timezone)}" if following else " — последнее, ждём ответа"
+        )
+        claimed = await session.execute(
+            sa.update(CampaignContact)
+            .where(
+                CampaignContact.id == cid,
+                CampaignContact.status == CampaignStatus.WINBACK.value,
+                sa.func.coalesce(CampaignContact.winback_step, 0) == step,
+            )
+            .values(
+                winback_step=step + 1,
+                winback_last_at=now,
+                status_reason=reason,
+                conversation_id=conv.id.hex,
+                updated_at=now,
+            )
+        )
+        if not claimed.rowcount:
+            await session.rollback()
+            return False
+        await session.commit()
+
+    await _enqueue(deps, outbox_id)
+    log.info("campaign_message_queued", kind="touch", step=step + 1)
+    return True
+
+
+async def _touch_params(session: AsyncSession, conv: Conversation, kb: Any, lang: Language) -> dict[str, str]:
+    """Подстановки касания: имя ребёнка и зал из заявки, если они есть."""
+    lead = (
+        await session.execute(
+            sa.select(Lead).where(Lead.conversation_id == conv.id).order_by(Lead.updated_at.desc()).limit(1)
+        )
+    ).scalar_one_or_none()
+    params: dict[str, str] = {}
+    if lead is not None and lead.child_name:
+        params["child"] = lead.child_name
+    gym = kb.gym(getattr(lead, "gym_id", None) or "") if lead is not None else None
+    if gym is not None and gym.active:
+        title = gym.title.get(lang)
+        address = gym.address.get(lang)
+        if title:
+            params["gym"] = f"{title}, {address}" if address else title
+            params["gym_title"] = title
+    return params
+
+
 async def _conversation(session: AsyncSession, row: CampaignContact, known: BotFacts, *, settings: Any, kb: Any) -> Conversation | None:
     """Диалог бота с этим номером; нет — заводится, как завёл бы его первый ответ клиента.
 
@@ -846,15 +1227,29 @@ async def _sent_since(session: AsyncSession, since: datetime) -> int:
             sa.select(sa.func.count()).select_from(CampaignContact).where(CampaignContact.reminder_sent_at >= since)
         )
     ).scalar_one()
-    return int(first or 0) + int(reminders or 0)
+    touches = (
+        await session.execute(
+            sa.select(sa.func.count()).select_from(CampaignContact).where(CampaignContact.winback_last_at >= since)
+        )
+    ).scalar_one()
+    return int(first or 0) + int(reminders or 0) + int(touches or 0)
 
 
 async def _last_send(session: AsyncSession) -> datetime | None:
-    """Когда ушло последнее сообщение рассылки."""
-    first, reminder = (
-        await session.execute(sa.select(sa.func.max(CampaignContact.sent_at), sa.func.max(CampaignContact.reminder_sent_at)))
+    """Когда ушло последнее сообщение рассылки: первое, напоминание или касание.
+
+    Первое сообщение администратора тоже в счёт паузы: с номера только что ушло сообщение.
+    """
+    first, reminder, touch = (
+        await session.execute(
+            sa.select(
+                sa.func.max(CampaignContact.sent_at),
+                sa.func.max(CampaignContact.reminder_sent_at),
+                sa.func.max(CampaignContact.winback_last_at),
+            )
+        )
     ).one()
-    moments = [_aware(_ts(value)) for value in (first, reminder) if value is not None]
+    moments = [_aware(_ts(value)) for value in (first, reminder, touch) if value is not None]
     return max((moment for moment in moments if moment is not None), default=None)
 
 
@@ -916,6 +1311,11 @@ def _aware(value: datetime | None) -> datetime | None:
     return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
+def _day(moment: datetime, tz_name: str) -> str:
+    """Дата по часам школы — так её читает администратор."""
+    return moment.astimezone(_zone(tz_name)).strftime("%d.%m")
+
+
 def _zone(tz_name: str) -> ZoneInfo:
     try:
         return ZoneInfo(tz_name)
@@ -955,8 +1355,12 @@ def _now() -> datetime:
 
 __all__ = [
     "DRAFTS_PER_PASS",
+    "STARTED_BY_BOT",
+    "STARTED_BY_MANAGER",
+    "STARTED_BY_NUDGES",
     "TASK_NAME",
     "campaign_cron",
+    "collect",
     "day_start",
     "draft",
     "first_message_id",
@@ -966,6 +1370,9 @@ __all__ = [
     "send",
     "send_first",
     "send_reminder",
+    "send_touch",
+    "touch_message_id",
+    "touches_due",
     "track",
     "within_hours",
     "write_draft",

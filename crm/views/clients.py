@@ -11,6 +11,7 @@ from flask import Blueprint, Response, flash, redirect, render_template, request
 from crm.app import config, data, login_required
 from crm.botdb import CHANNEL_TITLES
 from crm.forms import integer, text
+from crm.views.kb_content import FOLLOWUP_LABELS
 
 #: Метка кодировки в начале файла: без неё Excel открывает кириллицу
 #: иероглифами, и выгрузку считают битой.
@@ -69,7 +70,81 @@ def show(conv_id: str) -> Any:
         client=client,
         dialog=bot.dialog(conv_id),
         lead=bot.lead_for(conv_id),
+        nudge=_nudge_plan(bot, conv_id),
+        nudge_labels=FOLLOWUP_LABELS,
+        winback=_winback(client),
     )
+
+
+def _winback(client: Any) -> dict[str, Any] | None:
+    """Клиент в «Возврате клиентов»: статус и следующее касание. Сбой карточку не роняет."""
+    try:
+        from app.campaign.contacts import CampaignStatus, next_touch_at
+        from crm.views.campaign import STATUS_TITLES, _store, _winback_days
+
+        contact = _store().by_chat(client.chat_id)
+        if contact is None:
+            return None
+        upcoming = (
+            next_touch_at(contact.winback_since, contact.winback_step, _winback_days())
+            if contact.status == CampaignStatus.WINBACK.value
+            else None
+        )
+        return {"contact": contact, "status": STATUS_TITLES.get(contact.status, contact.status), "next_at": upcoming}
+    except Exception:  # noqa: BLE001 - без строки о возврате карточка всё равно нужна
+        return None
+
+
+def _nudge_plan(bot: Any, conv_id: str) -> Any:
+    """Дожим клиента для карточки. Сбой чтения карточку не роняет."""
+    try:
+        return bot.nudge_plan(conv_id, quiet=_quiet_hours())
+    except Exception:  # noqa: BLE001 - без блока дожима карточка всё равно нужна
+        return None
+
+
+def _quiet_hours() -> tuple[int, int]:
+    """Тихие часы владельца: в них бот напоминаний не шлёт, а переносит на утро."""
+    try:
+        from app.admin.runtime_settings import load_runtime_settings
+
+        settings = load_runtime_settings(config().admin_db)
+        return int(settings.quiet_start), int(settings.quiet_end)
+    except Exception:  # noqa: BLE001 - настройки недоступны: работает значение конфигурации
+        from app.config import get_settings
+
+        defaults = get_settings()
+        return int(defaults.followup_quiet_hours_start), int(defaults.followup_quiet_hours_end)
+
+
+@bp.route("/<conv_id>/nudges-off", methods=["POST"])
+@login_required
+def nudges_off(conv_id: str) -> Any:
+    """«Не дожимать»: бот больше не пишет этому клиенту первым."""
+    bot = data()
+    if bot.client(conv_id) is None:
+        flash("Такого клиента нет.", "error")
+        return redirect(url_for("clients.index"))
+    if bot.stop_nudges(conv_id):
+        flash("Дожим выключен: бот больше не пишет этому клиенту первым.", "ok")
+    else:
+        flash("Не получилось выключить дожим.", "error")
+    return redirect(url_for("clients.show", conv_id=conv_id))
+
+
+@bp.route("/<conv_id>/nudges-on", methods=["POST"])
+@login_required
+def nudges_on(conv_id: str) -> Any:
+    """Снимает запрет напоминаний, поставленный здесь или стоп-словом клиента."""
+    bot = data()
+    if bot.client(conv_id) is None:
+        flash("Такого клиента нет.", "error")
+        return redirect(url_for("clients.index"))
+    if bot.resume_nudges(conv_id):
+        flash("Дожим снова включён: цепочка начнётся, когда клиент напишет.", "ok")
+    else:
+        flash("Не получилось включить дожим.", "error")
+    return redirect(url_for("clients.show", conv_id=conv_id))
 
 
 @bp.route("/<conv_id>/reply", methods=["POST"])

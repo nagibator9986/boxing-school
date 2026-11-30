@@ -263,7 +263,10 @@ class Settings(BaseSettings):
 
     # --- follow-up ----------------------------------------------------------
     followup_enabled: bool = True
-    followup_max_attempts: int = 2
+    #: Сколько шагов дожима подряд уходит без ответа клиента — страховка поверх
+    #: ``max_times`` каждого шага. Ответ клиента счёт обнуляет. Было 2 при двух шагах;
+    #: с 20.11.2026 шагов четыре (``kb/policies.yaml``), и потолок их не обрезает.
+    followup_max_attempts: int = 4
     followup_quiet_hours_start: int = 21
     followup_quiet_hours_end: int = 9
 

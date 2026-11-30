@@ -1836,6 +1836,17 @@ async def _handle_echo(
             correlation_id=correlation_id,
         )
 
+    started = await _campaign_manual_start(deps, db, conv, inbound, kb=kb, now=now)
+    if started is not None:
+        return _decision(
+            DecisionAction.SILENT,
+            started,
+            inbound=inbound,
+            conv_id=conv.id,
+            lang=Language.parse(conv.lang),
+            correlation_id=correlation_id,
+        )
+
     await conv_session.record_inbound(db, conv, inbound, author=Author.OPERATOR)
     if inbound.text:
         # Оператор — часть диалога: его реплика обязана быть видна модели после
@@ -4141,6 +4152,60 @@ _GREETING_START_RE: Final[re.Pattern[str]] = re.compile(
 )
 
 
+async def _campaign_manual_start(
+    deps: PipelineDeps,
+    db: AsyncSession,
+    conv: Conversation,
+    inbound: InboundMessage,
+    *,
+    kb: KBSnapshot | None,
+    now: datetime,
+) -> str | None:
+    """Администратор сама написала клиенту из «Возврата клиентов» — бот ведёт дальше.
+
+    Владелец 26.11.2026: «менеджер сама напишет каждому стартовое сообщение, дальше уже
+    бот должен будет проработать сам». Такое сообщение не ставит боту паузу: оно ложится
+    в историю модели (с заметкой, кто и зачем написал), напоминания дожима снимаются —
+    дальше напоминание и касания ведёт рассылка, — а ответ клиента бот ведёт сам. Живой
+    разговор (клиент писал недавно или ответил на прошлое) и номер не из списка — как
+    прежде, ``None``: в диалог вошёл человек. Любой сбой здесь — тоже ``None``.
+    """
+    if not (inbound.text or "").strip():
+        return None
+    if _is_auto_greeting(
+        inbound.text, _owner_settings(deps), brand=kb.policies.org_brand if kb is not None else ""
+    ):
+        # Автоответ WhatsApp Business тоже приходит «чужим» эхом — но это не администратор.
+        return None
+    try:
+        from app.campaign.manual import manual_start
+
+        start = await manual_start(
+            db, conv, text=inbound.text or "", now=now, tz_name=deps.settings.timezone
+        )
+    except Exception as exc:  # noqa: BLE001 - рассылка не имеет права ломать приём сообщений
+        _log.warning("campaign_manual_start_failed", error=type(exc).__name__)
+        return None
+    if start is None:
+        return None
+    if int(conv.msg_in_count or 0) == 0:
+        # Диалог, заведённый этим эхом, получил время «клиент писал» — а клиент молчал.
+        conv.first_inbound_at = None
+        conv.last_inbound_at = None
+    await conv_session.record_inbound(db, conv, inbound, author=Author.OPERATOR)
+    turns: list[dict[str, Any]] = []
+    if start.note:
+        turns.append({"role": "user", "parts": [{"text": start.note}]})
+    turns.append({"role": "model", "parts": [{"text": (inbound.text or "").strip()}]})
+    await conv_session.save_turn(db, conv, turns)
+    if start.lift_pause:
+        await pause.resume(deps.state, db, conv.id, conv.conv_key, by="admin")
+    await _cancel_followups(db, conv.id, reason="campaign_manual_start", keep_trial=True)
+    reason = "campaign_manual_start" if start.note else "campaign_manual_more"
+    _log.info(reason, conv_key=conv.conv_key)
+    return reason
+
+
 def _is_chat_opener(inbound: InboundMessage, kb: KBSnapshot | None) -> bool:
     """Открыл ли администратор чат перед рассылкой (``policies.campaign.chat_openers``).
 
@@ -4576,6 +4641,7 @@ async def _schedule_followups(
             policy=kb.policies.followup_policy,
             client_text=client_text,
             closing_words=kb.policies.followup_closing_words,
+            repeat_after_days=kb.policies.followup_repeat_after_days,
         )
     except Exception as exc:  # noqa: BLE001
         _log.warning("followup_schedule_failed", error=type(exc).__name__)

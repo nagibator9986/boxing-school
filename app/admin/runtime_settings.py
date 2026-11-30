@@ -177,6 +177,8 @@ class RuntimeSettings:
     campaign_enabled: bool = False
     campaign_daily_limit: int = 12
     campaign_hours: tuple[int, int] = (600, 1200)
+    #: Бот сам пишет тем, кому уже написали и кто молчит: напоминание и касания.
+    winback_enabled: bool = True
 
     # ------------------------------------------------------------------ чтение
     @classmethod
@@ -210,6 +212,7 @@ class RuntimeSettings:
             campaign_enabled=_as_bool(values.get("campaign_enabled", ""), False),
             campaign_daily_limit=_as_count(values.get("campaign_daily_limit", ""), 12),
             campaign_hours=_minutes_range(values.get("campaign_hours", ""), (600, 1200)),
+            winback_enabled=_as_bool(values.get("winback_enabled", ""), True),
         )
 
     # ------------------------------------------------------------ применение

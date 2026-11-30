@@ -204,3 +204,14 @@ pre.raw { background: var(--bg); border: 1px solid var(--line); border-radius: 8
 
 /* Номер телефона не рвётся на две строки (список «Возврат клиентов»). */
 .nowrap { white-space: nowrap; }
+
+/* Единый список «Возврата клиентов» (27.11.2026): заголовки групп, текст сообщения, кнопки. */
+.campaign-list tr.group-row th { padding-top: 18px; font-size: 15px; text-transform: none; letter-spacing: 0; color: var(--text, inherit); }
+.campaign-list tr.group-row th .mini { display: block; font-weight: 400; margin-top: 2px; }
+.campaign-list .msg { white-space: pre-wrap; display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical; overflow: hidden; }
+.campaign-list .actions-cell { white-space: nowrap; }
+.campaign-list .actions-cell > * { display: block; margin: 0 0 6px; }
+.warn-text { color: var(--warn); }
+.campaign-list details.outcome summary { list-style: none; cursor: pointer; }
+.campaign-list details.outcome summary::-webkit-details-marker { display: none; }
+.campaign-list details.outcome form > * { display: block; margin: 6px 0 0; }

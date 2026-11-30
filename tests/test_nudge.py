@@ -117,16 +117,25 @@ async def test_silent_client_gets_a_nudge_scheduled(deps, llm) -> None:
     assert FollowupKind.FU_SOFT.value in await pending_nudges(deps)
 
 
-async def test_farewell_cancels_the_nudge(deps, llm) -> None:
-    """Клиент попрощался — напоминания не будет.
+async def test_farewell_cancels_the_half_hour_nudge(deps, llm) -> None:
+    """Клиент попрощался — получасового «остались вопросы?» не будет.
 
     Живая переписка 03.09.2026 заканчивалась словами «Отлично спасибо большое».
     Напоминание через полчаса после них выглядело бы навязчивостью.
+
+    Но записи на пробное так и нет, а «спасибо» и неделя тишины — тот самый клиент,
+    которого владелец 20.11.2026 попросил дожимать: шаги «на следующий день» и дальше
+    остаются.
     """
     await client_says(deps, llm, "nu-2", "А сколько стоит абонемент?")
     await client_says(deps, llm, "nu-3", "Отлично спасибо большое", answer="Спасибо, ждём вас!")
 
-    assert await pending_nudges(deps) == []
+    pending = await pending_nudges(deps)
+    assert FollowupKind.FU_SOFT.value not in pending
+    assert sorted(pending) == sorted(
+        kind.value
+        for kind in (FollowupKind.FU_VALUE, FollowupKind.FU_DOUBT, FollowupKind.FU_LAST)
+    )
 
 
 async def test_operator_takeover_cancels_the_nudge(deps, llm) -> None:

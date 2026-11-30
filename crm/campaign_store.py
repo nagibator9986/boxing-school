@@ -90,6 +90,13 @@ class ContactRow:
     send_attempt: int | None = None
     #: Ответ Wazzup на недоставленное первое сообщение — как есть, для разбора причины.
     delivery_error: str | None = None
+    #: Кто начал круг: ``bot``, ``manager`` (написала администратор), ``nudges`` (после
+    #: дожима бота). Пусто — строка до 26.11.2026.
+    started_by: str | None = None
+    #: Касания: от какого момента сроки, сколько ушло, когда последнее.
+    winback_since: datetime | None = None
+    winback_step: int | None = None
+    winback_last_at: datetime | None = None
 
     @property
     def message(self) -> str | None:
@@ -137,6 +144,23 @@ _WRITTEN: Final[tuple[CampaignStatus, ...]] = (
     CampaignStatus.DECLINED,
     CampaignStatus.NO_ANSWER,
     CampaignStatus.UNDELIVERED,
+    CampaignStatus.WINBACK,
+)
+
+#: Откуда «не писать»: кому ещё не писали (уже занимается, отказался по телефону, не клиент)
+#: и кому бот ещё напишет сам (напоминание или касание).
+_STOPPABLE: Final[tuple[str, ...]] = tuple(
+    status.value
+    for status in (
+        CampaignStatus.NEEDS_CHECK,
+        CampaignStatus.READY,
+        CampaignStatus.DRAFT,
+        CampaignStatus.APPROVED,
+        CampaignStatus.SENT,
+        CampaignStatus.NO_ANSWER,
+        CampaignStatus.WINBACK,
+        CampaignStatus.UNDELIVERED,
+    )
 )
 
 #: Где человек ещё может отметить исход: до отправки.
@@ -302,6 +326,17 @@ class CampaignStore:
             list(statuses),
         )
         return [(row["segment"], int(row["n"])) for row in rows]
+
+    def by_chat(self, chat_id: str) -> ContactRow | None:
+        """Контакт списка с этим номером (по последним десяти цифрам) или ``None``."""
+        from app.core.ignore_list import tail
+
+        key = tail(chat_id)
+        if not key:
+            return None
+        rows = [row for row in self._query(f"SELECT * FROM {TABLE} WHERE chat_id LIKE ?", (f"%{key}",))
+                if tail(row["chat_id"]) == key]
+        return self._row(rows[0]) if rows else None
 
     def contact(self, contact_id: str) -> ContactRow | None:
         rows = self._query(f"SELECT * FROM {TABLE} WHERE id = ?", (contact_id,))
@@ -659,6 +694,27 @@ class CampaignStore:
         )
         return [str(row["id"]) for row in rows]
 
+    def stop(self, contact_id: str, *, now: datetime) -> bool:
+        """«Не писать»: ни первого сообщения, ни напоминаний, ни касаний. Контакт — в «Не пишем».
+
+        Для того, что выяснилось без бота: уже занимается, отказался по телефону, не клиент.
+        Ответ клиента бот всё равно ведёт — это не стоп-слово, а решение школы не писать первой.
+        Вернуть — «Вернуть в «Написать»» (``restore``).
+        """
+        try:
+            with self._write() as conn:
+                marks = ", ".join("?" for _ in _STOPPABLE)
+                changed = conn.execute(
+                    f"UPDATE {TABLE} SET status = ?, status_reason = ?, updated_at = ?"
+                    f" WHERE id = ? AND status IN ({marks})",
+                    (CampaignStatus.EXCLUDED.value, "Больше не писать — решение администратора", _stamp(now),
+                     contact_id, *_STOPPABLE),
+                ).rowcount
+        except sqlite3.Error as exc:
+            _log.error("campaign_stop_failed", error=str(exc))
+            raise StoreBusy(str(exc)) from exc
+        return bool(changed)
+
     def unapprove(self, contact_id: str, *, now: datetime) -> bool:
         """Вернуть одобренное в черновики, пока оно не ушло."""
         try:
@@ -699,13 +755,21 @@ class CampaignStore:
         statuses = self.counts()
         replied = self._query(f"SELECT COUNT(*) AS n FROM {TABLE} WHERE replied_at IS NOT NULL")
         stamp = _stamp(since)
+        touches = self._has_column("winback_last_at")
         today = self._query(
             f"SELECT (SELECT COUNT(*) FROM {TABLE} WHERE sent_at >= ?)"
-            f" + (SELECT COUNT(*) FROM {TABLE} WHERE reminder_sent_at >= ?) AS n",
-            (stamp, stamp),
+            f" + (SELECT COUNT(*) FROM {TABLE} WHERE reminder_sent_at >= ?)"
+            + (f" + (SELECT COUNT(*) FROM {TABLE} WHERE winback_last_at >= ?)" if touches else "")
+            + " AS n",
+            (stamp, stamp, stamp) if touches else (stamp, stamp),
         )
-        last = self._query(f"SELECT MAX(sent_at) AS a, MAX(reminder_sent_at) AS b FROM {TABLE}")
-        moments = [_parse_ts(last[0][name]) for name in ("a", "b")] if last else []
+        last = self._query(
+            "SELECT MAX(sent_at) AS a, MAX(reminder_sent_at) AS b"
+            + (", MAX(winback_last_at) AS c" if touches else "")
+            + f" FROM {TABLE}"
+        )
+        names = ("a", "b", "c") if touches else ("a", "b")
+        moments = [_parse_ts(last[0][name]) for name in names] if last else []
         last_sent = max((moment for moment in moments if moment), default=None)
         return Funnel(
             statuses=statuses,
@@ -714,6 +778,14 @@ class CampaignStore:
             last_sent_at=last_sent.astimezone(self._tz) if last_sent else None,
             template_drafts=len(self.template_drafts()),
         )
+
+    def _has_column(self, name: str) -> bool:
+        """Есть ли колонка: новые колонки дописывает запуск бота, CRM может его опередить."""
+        try:
+            with self._session() as conn:
+                return any(row["name"] == name for row in conn.execute(f"PRAGMA table_info({TABLE})"))
+        except sqlite3.Error:
+            return False
 
     # -------------------------------------------------------------- база бота
     def _facts_for(self, facts: dict[str, BotFacts], chat_id: str) -> BotFacts:
@@ -767,6 +839,10 @@ class CampaignStore:
             reminder_sent_at=local("reminder_sent_at"),
             replied_at=local("replied_at"),
             send_attempt=row["send_attempt"] if "send_attempt" in row.keys() else None,
+            started_by=row["started_by"] if "started_by" in row.keys() else None,
+            winback_since=local("winback_since") if "winback_since" in row.keys() else None,
+            winback_step=row["winback_step"] if "winback_step" in row.keys() else None,
+            winback_last_at=local("winback_last_at") if "winback_last_at" in row.keys() else None,
         )
 
 

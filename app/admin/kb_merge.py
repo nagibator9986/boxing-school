@@ -13,8 +13,9 @@
 * на томе его не меняли — берётся из выпуска;
 * поменяли оба по-разному — остаётся правка владельца, а путь значения уходит в конфликты.
 
-Словари сливаются по ключам, списки записей с ``id`` (залы, вопросы, материалы) — по ``id``.
-Остальные списки (дни занятий, районы) — одно значение целиком: склеивать их по элементам
+Словари сливаются по ключам, списки записей с ``id`` (залы, вопросы, материалы) — по ``id``,
+напоминания — по коду события ``event``: 20.11.2026 выпуск добавил в дожим шаги, и срок первого
+шага, поправленный владельцем в CRM, не должен был отменить их целиком. Остальные списки (дни занятий, районы) — одно значение целиком: склеивать их по элементам
 значило бы получить расписание, которого не задавал никто.
 """
 
@@ -83,14 +84,26 @@ def _merge_mapping(base: Mapping[Any, Any], ours: Any, theirs: Mapping[Any, Any]
             continue
         if isinstance(b, Mapping) and isinstance(o, Mapping) and isinstance(t, Mapping):
             _merge_mapping(b, o, t, here, report)
-        elif _keyed(b) and _keyed(o) and _keyed(t):
-            _merge_keyed(b, o, t, here, report)
+        elif (field := _key_field(b, o, t)) is not None:
+            _merge_keyed(b, o, t, here, report, field=field)
         else:
             report.conflicts.append(here)
 
 
-def _keyed(value: Any) -> bool:
-    """Список записей с уникальным ``id``: залы, вопросы, материалы.
+#: Поля, по которым запись списка узнаётся во всех трёх версиях.
+_KEY_FIELDS: tuple[str, ...] = ("id", "event")
+
+
+def _key_field(*values: Any) -> str | None:
+    """Поле, по которому все три списка сливаются запись за записью, или ``None``."""
+    for field_name in _KEY_FIELDS:
+        if all(_keyed(value, field_name) for value in values):
+            return field_name
+    return None
+
+
+def _keyed(value: Any, field_name: str = "id") -> bool:
+    """Список записей с уникальным ключом: залы, вопросы, материалы (``id``), напоминания (``event``).
 
     Пустой список с ними совместим: в прошлом выпуске записей могло не быть вовсе, и тогда
     новые записи выпуска и записи, заведённые в CRM, должны остаться и те и другие.
@@ -99,16 +112,18 @@ def _keyed(value: Any) -> bool:
         return False
     if not value:
         return True
-    ids = [item.get("id") if isinstance(item, Mapping) else None for item in value]
+    ids = [item.get(field_name) if isinstance(item, Mapping) else None for item in value]
     return all(isinstance(item_id, str) for item_id in ids) and len(set(ids)) == len(ids)
 
 
-def _merge_keyed(base: list[Any], ours: list[Any], theirs: list[Any], path: str, report: MergeReport) -> None:
-    by_base = {item["id"]: item for item in base}
-    by_theirs = {item["id"]: item for item in theirs}
+def _merge_keyed(
+    base: list[Any], ours: list[Any], theirs: list[Any], path: str, report: MergeReport, *, field: str = "id"
+) -> None:
+    by_base = {item[field]: item for item in base}
+    by_theirs = {item[field]: item for item in theirs}
 
     def position(item_id: str) -> int:
-        return next((i for i, item in enumerate(ours) if item.get("id") == item_id), -1)
+        return next((i for i, item in enumerate(ours) if item.get(field) == item_id), -1)
 
     previous: str | None = None
     for item_id, t in by_theirs.items():

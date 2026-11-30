@@ -29,18 +29,24 @@ __all__ = [
     "draft_prompt",
     "first_message_id",
     "history_note",
+    "manual_note",
     "offers_beyond_template",
     "other_sport",
     "reminder_message_id",
     "reminder_text",
     "template_body",
+    "touch_message_id",
+    "touch_text",
     "validate_draft",
+    "WINBACK_PREFIX",
 ]
 
 #: Ключи i18n. Сегмент без своего текста получает текст «интерес затих».
 HELLO_KEY: Final[str] = "campaign.hello"
 HELLO_ANON_KEY: Final[str] = "campaign.hello_anon"
 REMINDER_KEY: Final[str] = "campaign.reminder"
+#: Касание N — ``campaign.winback_N`` (с единицы), сроки — ``policies.campaign.winback_days``.
+WINBACK_PREFIX: Final[str] = "campaign.winback_"
 _FIRST_PREFIX: Final[str] = "campaign.first_"
 _FALLBACK_SEGMENT: Final[CampaignSegment] = CampaignSegment.FADED
 
@@ -154,6 +160,37 @@ def reminder_message_id(contact_id: str) -> UUID:
     return uuid5(_MESSAGE_NS, f"campaign:{contact_id}:reminder")
 
 
+def touch_message_id(contact_id: str, step: int, since: datetime) -> UUID:
+    """``crm_message_id`` касания ``step`` (с нуля) в круге, начатом ``since``.
+
+    Момент начала круга в идентификаторе: клиент, ответивший и снова замолчавший,
+    начинает касания заново, и его первое касание — уже другое сообщение для Wazzup.
+    """
+    return uuid5(_MESSAGE_NS, f"campaign:{contact_id}:winback:{int(step)}:{int(since.timestamp())}")
+
+
+def touch_text(kb: KBSnapshot, step: int, lang: Language, params: dict[str, str] | None = None) -> str | None:
+    """Текст касания ``step`` (с нуля). ``None`` — текста в базе нет или он пуст.
+
+    Строка с подстановкой, которой нет в ``params`` (например, ``{gym_title}`` у клиента
+    без зала), выпадает целиком — так же, как в шагах дожима.
+    """
+    import string
+
+    value = kb.i18n.strings.get(f"{WINBACK_PREFIX}{int(step) + 1}")
+    if value is None:
+        return None
+    template = value.get(lang) or value.ru or ""
+    values = params or {}
+    kept = [
+        line
+        for line in template.splitlines()
+        if all(name in values for _, name, _, _ in string.Formatter().parse(line) if name)
+    ]
+    text = string.Formatter().vformat("\n".join(kept), (), values).strip()
+    return text or None
+
+
 def offers_beyond_template(text: str | None, *, template: str | None) -> bool:
     """Предлагает ли текст то, чего нет в шаблоне: индивидуальные занятия, тарифы, чужой спорт.
 
@@ -240,6 +277,22 @@ def history_note(brief: Brief, *, tz_name: str) -> str:
         "клиентов» — раньше писал в школу, до бота, и пропал. Из разбора прошлой переписки "
         f"(это не слова клиента): {known}. Не пересказывай клиенту этот разбор. Имя и "
         "возраст ребёнка для записи уточни у самого клиента — разбор мог ошибиться."
+    )
+
+
+def manual_note(brief: Brief, *, tz_name: str, has_history: bool) -> str:
+    """Служебная заметка перед сообщением, которое администратор написала с номера бота.
+
+    Дальше разговор ведёт бот (владелец, 26.11.2026), и ответ клиента придёт на её слова:
+    модель должна знать, кто написал и зачем, и продолжить, а не начать знакомство заново.
+    """
+    known = "; ".join(line.removeprefix("- ") for line in _known(brief, tz_name=tz_name))
+    before = "" if has_history else " Раньше писал в школу, до бота."
+    return (
+        f"{NOTE_HEAD} Сообщение ниже клиенту написала администратор школы: клиент из списка "
+        f"«Возврат клиентов» — интересовался занятиями и пропал.{before} Что известно (это не "
+        f"слова клиента): {known}. Ответ клиента веди сам, продолжая её сообщение; не "
+        "пересказывай этот разбор. Имя и возраст ребёнка для записи уточни у самого клиента."
     )
 
 
