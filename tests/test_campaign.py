@@ -281,7 +281,7 @@ def _section(page: str, key: str) -> str:
     """Часть единого списка «Возврата клиентов» от заголовка группы до следующего."""
     start = page.index(f'id="{key}"')
     rest = page[start + 1:]
-    following = [rest.index(f'id="{other}"') for other in ("write", "waiting", "answered", "closed")
+    following = [rest.index(f'id="{other}"') for other in ("write", "waiting", "answered", "check", "closed")
                  if f'id="{other}"' in rest]
     return page[start:start + 1 + min(following)] if following else page[start:]
 
@@ -295,13 +295,15 @@ def test_upload_sorts_the_list_into_tabs(client, sandbox: CrmConfig) -> None:  #
 
     assert "новых 3" in page, page
     assert _status(sandbox, "77015550101")[0] == "ready"
-    assert _status(sandbox, "77015550102")[0] == "needs_check"
+    # «Проверить исход» больше не ждёт человека (30.11): статус по данным — «был на пробном».
+    assert _status(sandbox, "77015550102") == ("ready", "after_trial", "auto")
     assert _status(sandbox, "77015550103")[0] == "excluded"
-    # Одна вкладка (владелец, 27.11.2026): кому писать — сверху, «не пишем» — внизу.
     listing = client.get("/campaign/").get_data(as_text=True)
     write = _section(listing, "write")
-    assert "+7 701 555 01 02" in write and "Петрова Анна" in write
-    assert "+7 701 555 01 03" in _section(listing, "closed") and "+7 701 555 01 03" not in write
+    assert "Петрова Анна" in write and "+7 701 555 01 02" in write and "+7 701 555 01 03" not in write
+    assert '<span class="tag status">Был на пробном — купил ли, неизвестно</span>' in write
+    assert "статус по данным разбора" in write
+    assert "+7 701 555 01 03" in _section(listing, "closed")
     assert "Возврат клиентов" in client.get("/").get_data(as_text=True)
 
 
@@ -322,7 +324,8 @@ def test_the_bot_knows_what_the_file_does_not(client, sandbox: CrmConfig) -> Non
     assert _status(sandbox, "77015550201")[:2] == ("needs_check", "booked_unknown")  # пробное впереди
     assert _status(sandbox, "77015550202")[0] == "opted_out"      # стоп-слово боту
     assert _status(sandbox, "77015550203")[0] == "needs_check"    # свежий диалог
-    assert _status(sandbox, "77015550204")[:2] == ("needs_check", "booked_unknown")
+    # Записан ботом, пробное прошло: статус по данным — «дошёл ли, неизвестно», писать можно.
+    assert _status(sandbox, "77015550204")[:2] == ("ready", "booked_unknown")
     assert _status(sandbox, "77015550205")[0] == "excluded"       # сотрудник
     assert _status(sandbox, "77015550206")[0] == "ready"          # бот его не знает
     assert _status(sandbox, "77015550207")[0] == "needs_check"    # диалог ведёт администратор
@@ -375,9 +378,11 @@ def test_later_needs_a_date_and_keeps_it(client, sandbox: CrmConfig) -> None:  #
     _upload(client, [_row("77015550401", "Просил вернуться позже", later=datetime(2026, 11, 13))])
     contact = _contact_id(sandbox, "77015550401")
 
+    # Статус по данным — «просил позже», с датой из файла.
+    assert _status(sandbox, "77015550401") == ("ready", "later", "auto")
     page = client.post(f"/campaign/{contact}/outcome", data={"outcome": "later"}, follow_redirects=True)
     assert "укажите дату" in page.get_data(as_text=True)
-    assert _status(sandbox, "77015550401")[0] == "needs_check"
+    assert _status(sandbox, "77015550401")[2] == "auto", "без даты отметка не ставится"
 
     client.post(f"/campaign/{contact}/outcome", data={"outcome": "later", "not_before": "2026-12-01"})
     with closing(sqlite3.connect(sandbox.bot_db)) as conn, conn:
@@ -478,7 +483,7 @@ def test_a_busy_database_is_a_message_not_an_error_page(client, sandbox: CrmConf
         assert response.status_code == 200
         assert "База бота сейчас занята" in response.get_data(as_text=True)
     monkeypatch.undo()
-    assert _status(sandbox, "77015551301")[0] == "needs_check"
+    assert _status(sandbox, "77015551301") == ("ready", "faded", "auto"), "ничего не поменялось"
 
 
 def test_rows_that_failed_are_named_in_the_report(client) -> None:  # noqa: F811
@@ -496,8 +501,9 @@ def test_restore_returns_a_mistake_but_not_a_stop_word(client, sandbox: CrmConfi
     client.post(f"/campaign/{first}/outcome", data={"outcome": "refused"})
     assert _status(sandbox, "77015550501")[0] == "excluded"
 
+    # «Вернуть в «Написать»»: отметка снята, статус — снова по данным.
     client.post(f"/campaign/{first}/restore")
-    assert _status(sandbox, "77015550501")[:3] == ("needs_check", "faded", None)
+    assert _status(sandbox, "77015550501")[:3] == ("ready", "faded", "auto")
 
     assert _status(sandbox, "77015550502")[0] == "opted_out"
     page = client.post(f"/campaign/{second}/restore", follow_redirects=True).get_data(as_text=True)
@@ -780,7 +786,7 @@ def test_the_unclear_sheet_goes_to_a_human_check(client, sandbox: CrmConfig) -> 
     assert "Лист «Проверить контекст»: новых 1" in page
     assert _status(sandbox, "77015550895")[:2] == ("needs_check", "unclear")
     assert _status(sandbox, "77015550896") is None  # лист «Потенциальные» не загружался
-    check = _section(client.get("/campaign/").get_data(as_text=True), "write")
+    check = _section(client.get("/campaign/").get_data(as_text=True), "check")
     assert "Не хватает контекста (голосовые)" in check and "посмотрите чат" in check
     assert "нет листа «Отказы»" in parse_workbook(io.BytesIO(book), sheet="Отказы").errors[0]
 
@@ -827,7 +833,7 @@ def test_contacts_to_write_open_straight_into_whatsapp_web(client, sandbox: CrmC
         _draft(client, sandbox, chat_id)
     _set(sandbox, "77015550881", status="approved", approved_text="Текст?", approved_at="2026-11-03 06:10:00.000000")
     _set(sandbox, "77015550883", status="undelivered", approved_text="Текст?", sent_at="2026-11-02 06:00:00.000000")
-    _set(sandbox, "77015550884", status="needs_check", draft_text=None, draft_source=None, parent_name="Петрова Анна")
+    _set(sandbox, "77015550884", status="ready", draft_text=None, draft_source=None, parent_name="Петрова Анна")
     encoded = quote("Текст?", safe="")
 
     page = client.get("/campaign/").get_data(as_text=True)
@@ -842,3 +848,9 @@ def test_contacts_to_write_open_straight_into_whatsapp_web(client, sandbox: CrmC
     assert 'target="whatsapp-web"' in write and "Скопировать текст" in write and 'data-copy="Текст?"' in write
     # Вкладок больше нет — одна страница.
     assert "?tab=" not in page
+    # «Под вопросом» в «Написать» не попадает и заготовки не получает: мог уже оплатить.
+    _draft(client, sandbox, "77015550885")
+    _set(sandbox, "77015550885", status="needs_check", draft_text=None, draft_source=None)
+    page = client.get("/campaign/").get_data(as_text=True)
+    assert "77015550885" not in _section(page, "write")
+    assert 'href="https://web.whatsapp.com/send?phone=77015550885"' in _section(page, "check")

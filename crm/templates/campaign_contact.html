@@ -5,7 +5,7 @@
 <p class="page-note">{{ contact.phone }} · {{ segment_titles.get(contact.segment, contact.segment) }} ·
   <span class="tag {{ status_tones.get(contact.status, 'warn') }}">{{ status_titles.get(contact.status, contact.status) }}</span>
   {% if contact.started_by %}· {{ started_titles.get(contact.started_by, contact.started_by) }}{% endif %}
-  · <a href="{{ url_for('campaign.index') }}#{{ tab }}">к списку</a></p>
+  · <a href="{{ url_for('campaign.index', view=view) }}#{{ tab }}">к списку</a></p>
 
 {% if contact.status in startable %}
 {% set text = prefill or contact.message or '' %}
@@ -142,7 +142,7 @@
   <div class="card">
     <h2>Проверка</h2>
     {% if contact.status_reason and contact.status in ('needs_check', 'excluded') %}<p><b>{{ contact.status_reason }}</b></p>{% endif %}
-    {% if contact.outcome %}<p class="mini">Отмечено {{ contact.checked_at | dt }}: {{ outcome_titles.get(contact.outcome, contact.outcome) }}</p>{% endif %}
+    {% if contact.outcome %}<p class="mini">Отмечено {{ contact.checked_at | dt }}: {{ outcome_labels.get(contact.outcome, contact.outcome) }}</p>{% endif %}
     {% if contact.note %}<p class="mini">Заметка: {{ contact.note }}</p>{% endif %}
 
     {% if checkable %}

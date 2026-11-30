@@ -698,3 +698,85 @@ async def test_the_new_columns_reach_an_old_table(tmp_path: Path) -> None:
     await engine.dispose()
 
     assert report == ["в campaign_contact добавлены колонки: started_by, winback_since, winback_step, winback_last_at"]
+
+
+# --------------------------------------------------------------------------- #
+# Статусы по данным разбора (30.11): «Проверить исход» без человека
+# --------------------------------------------------------------------------- #
+from app.campaign.contacts import CampaignOutcome, auto_decision  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    ("segment", "trial", "payment", "status", "result"),
+    [
+        (CampaignSegment.AFTER_TRIAL, "Есть текст о посещении", "Неизвестно", CampaignStatus.READY, CampaignSegment.AFTER_TRIAL),
+        (CampaignSegment.FADED, "Есть текст о посещении", "Неизвестно", CampaignStatus.READY, CampaignSegment.AFTER_TRIAL),
+        (CampaignSegment.BOOKED_UNKNOWN, "Записан, исход неизвестен", "Неизвестно", CampaignStatus.READY, CampaignSegment.BOOKED_UNKNOWN),
+        (CampaignSegment.BOOKED_UNKNOWN, "Сообщено об отмене", "Неизвестно", CampaignStatus.READY, CampaignSegment.NO_SHOW),
+        (CampaignSegment.AFTER_TRIAL, "Есть текст о неявке", "Неизвестно", CampaignStatus.READY, CampaignSegment.NO_SHOW),
+        # Просил счёт — текст про оплату, даже если был на пробном.
+        (CampaignSegment.INVOICE, "Есть текст о посещении", "Запрашивал счёт; оплата неизвестна", CampaignStatus.READY, CampaignSegment.INVOICE),
+        (CampaignSegment.LATER, "Обсуждали", "Неизвестно", CampaignStatus.READY, CampaignSegment.LATER),
+        (CampaignSegment.FORMER, "Неизвестно", "Неизвестно", CampaignStatus.READY, CampaignSegment.FORMER),
+        # Сообщил об оплате — не пишем; «оплата неизвестна» оплатой не считается.
+        (CampaignSegment.INVOICE, "Есть текст о посещении", "Сообщил об оплате; учёт не проверен", CampaignStatus.EXCLUDED, CampaignSegment.INVOICE),
+        # «Не оплатил» — не оплата, хоть в нём и есть «оплатил».
+        (CampaignSegment.INVOICE, "Обсуждали", "Обещал оплатить, но так и не оплатил", CampaignStatus.READY, CampaignSegment.INVOICE),
+        # Разбор не понял переписку — пока не писать.
+        (CampaignSegment.UNCLEAR, "Неизвестно", "Неизвестно", CampaignStatus.NEEDS_CHECK, CampaignSegment.UNCLEAR),
+        (CampaignSegment.LIVE, "Обсуждали", "Неизвестно", CampaignStatus.EXCLUDED, CampaignSegment.LIVE),
+    ],
+)
+def test_a_status_from_the_analysis(segment, trial, payment, status, result) -> None:
+    decision = auto_decision(segment, BotFacts(), trial_info=trial, payment_info=payment, now=NOW)
+    assert (decision.status, decision.segment) == (status, result)
+    assert decision.reason
+
+
+@pytest.mark.parametrize(
+    ("facts", "status", "words"),
+    [
+        (BotFacts(stop_word=True), CampaignStatus.OPTED_OUT, "стоп"),
+        (BotFacts(ignored=True), CampaignStatus.EXCLUDED, "исключений"),
+        (BotFacts(lead_status="converted"), CampaignStatus.EXCLUDED, "купил"),
+        (BotFacts(lead_status="trial_booked", trial_at=NOW + DAY), CampaignStatus.NEEDS_CHECK, "после него"),
+        (BotFacts(lead_status="trial_booked", trial_at=NOW - 5 * DAY), CampaignStatus.READY, "дошёл ли"),
+        (BotFacts(human_pause=True), CampaignStatus.NEEDS_CHECK, "администратор"),
+        (BotFacts(last_activity_at=NOW - DAY), CampaignStatus.NEEDS_CHECK, "свежий"),
+    ],
+)
+def test_the_bot_knows_better_than_the_file(facts: BotFacts, status: CampaignStatus, words: str) -> None:
+    decision = auto_decision(CampaignSegment.AFTER_TRIAL, facts, trial_info="Есть текст о посещении",
+                             payment_info="Неизвестно", now=NOW)
+    assert decision.status is status and words in decision.reason
+
+
+async def test_the_worker_sets_statuses_by_the_data_but_never_over_a_human(deps) -> None:
+    attended = await _contact(deps, status=CampaignStatus.NEEDS_CHECK, segment=CampaignSegment.AFTER_TRIAL,
+                              trial_info="Есть текст о посещении", payment_info="Неизвестно")
+    paid = await _contact(deps, chat_id=OTHER, status=CampaignStatus.NEEDS_CHECK, segment=CampaignSegment.INVOICE,
+                          payment_info="Сообщил об оплате; учёт не проверен")
+    human = await _contact(deps, chat_id="77015550933", status=CampaignStatus.NEEDS_CHECK,
+                           segment=CampaignSegment.AFTER_TRIAL, outcome=CampaignOutcome.WRITE.value,
+                           checked_at=NOW - DAY, status_reason="Писал боту после проверки — проверить заново")
+    wrestler = await _contact(deps, chat_id="77015550934", status=CampaignStatus.NEEDS_CHECK,
+                              segment=CampaignSegment.FADED, summary="Спрашивал про борьбу для сына")
+    live = await _contact(deps, chat_id="77015550935", status=CampaignStatus.NEEDS_CHECK, segment=CampaignSegment.FADED)
+    await _conv(deps, "77015550935", last_inbound=NOW - timedelta(hours=5))
+
+    assert await campaign.autocheck(deps, now=NOW, silent=frozenset()) == 2
+
+    row = await _row(deps, attended)
+    assert (row.status, row.segment, row.outcome) == ("ready", "after_trial", "auto")
+    assert _aware(row.checked_at) == NOW and "оплатил ли — неизвестно" in row.status_reason
+    row = await _row(deps, paid)
+    assert (row.status, row.outcome) == ("excluded", "auto") and "сообщил об оплате" in row.status_reason
+    assert (await _row(deps, human)).status == "needs_check", "решение человека данные не переписывают"
+    assert "другой спорт" in (await _row(deps, wrestler)).status_reason
+    row = await _row(deps, live)
+    assert row.status == "needs_check" and "свежий" in row.status_reason and row.outcome is None
+    # Повторный проход ничего не меняет.
+    assert await campaign.autocheck(deps, now=NOW + timedelta(minutes=1), silent=frozenset()) == 0
+    # Разговор кончился — через неделю данные ставят статус сами.
+    assert await campaign.autocheck(deps, now=NOW + 8 * DAY, silent=frozenset()) == 1
+    assert (await _row(deps, live)).status == "ready"

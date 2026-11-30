@@ -40,9 +40,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.campaign.contacts import (
     IN_PLAY,
     BotFacts,
+    CampaignOutcome,
     CampaignSegment,
     CampaignStatus,
     Decision,
+    auto_decision,
     next_touch_at,
     progress,
     send_check,
@@ -170,6 +172,10 @@ async def campaign_cron(ctx: dict[str, Any]) -> None:
                 due = await track(deps, now=now, policy=policy, silent=silent)
             except Exception as exc:  # noqa: BLE001 - статусы подождут следующего прохода
                 log.warning("campaign_track_failed", error=type(exc).__name__)
+        try:
+            await autocheck(deps, now=now, silent=silent)
+        except Exception as exc:  # noqa: BLE001 - статусы по данным подождут следующего прохода
+            log.warning("campaign_autocheck_failed", error=type(exc).__name__)
         if kb is not None:
             try:
                 await recheck(deps, kb=kb)
@@ -195,7 +201,13 @@ async def _has_work(deps: Any) -> bool:
                     sa.select(CampaignContact.id)
                     .where(
                         CampaignContact.status.in_(
-                            (CampaignStatus.READY.value, CampaignStatus.DRAFT.value, CampaignStatus.APPROVED.value, *_TRACKED)
+                            (
+                                CampaignStatus.NEEDS_CHECK.value,
+                                CampaignStatus.READY.value,
+                                CampaignStatus.DRAFT.value,
+                                CampaignStatus.APPROVED.value,
+                                *_TRACKED,
+                            )
                         )
                     )
                     .limit(1)
@@ -213,6 +225,66 @@ async def _has_work(deps: Any) -> bool:
             log.debug("campaign_table_unavailable", error=type(exc).__name__)
             return False
     return found is not None
+
+
+# --------------------------------------------------------------------------- #
+# 0. Статусы по данным разбора
+# --------------------------------------------------------------------------- #
+async def autocheck(deps: Any, *, now: datetime, silent: frozenset[str]) -> int:
+    """«Проверить исход» без человека: статус по данным разбора и базе бота (владелец, 30.11.2026).
+
+    Берутся только контакты, исход которых человек не отмечал (или отмечали сами данные):
+    решение человека не переписывается никогда. Статус по данным ставит отметку «auto» и
+    время — дальше сверка ведёт контакт так же, как проверенный человеком. Кто пока не
+    готов (пробное впереди, свежий разговор с ботом, администратор в диалоге), остаётся «пока
+    не писать» с причиной, и следующий проход переставит статус, когда причина пройдёт.
+    Возвращает, у скольких контактов статус изменился.
+    """
+    changed = 0
+    async with deps.sessionmaker() as session:
+        rows = (
+            await session.execute(
+                sa.select(CampaignContact).where(
+                    CampaignContact.status == CampaignStatus.NEEDS_CHECK.value,
+                    sa.or_(CampaignContact.outcome.is_(None), CampaignContact.outcome == CampaignOutcome.AUTO.value),
+                )
+            )
+        ).scalars().all()
+        if not rows:
+            return 0
+        facts = await _bot_facts(session, now)
+        for row in rows:
+            known = facts_for(facts, row.chat_id, silent=silent)
+            decision = auto_decision(
+                _segment(row.segment), known, trial_info=row.trial_info, payment_info=row.payment_info, now=now
+            )
+            if decision.status is CampaignStatus.READY:
+                sport = other_sport(_brief(row))
+                if sport is not None:
+                    # Спрашивал только о спорте, которого в школе нет: приглашать ли — решает человек.
+                    decision = Decision(
+                        CampaignStatus.NEEDS_CHECK, decision.segment,
+                        f"Спрашивал про другой спорт («{sport}…») — в школе его нет. Писать ли?",
+                    )
+            before = row.status  # update ниже синхронизирует объект сессии — запоминаем заранее
+            values: dict[str, Any] = {}
+            if decision.status.value != before:
+                values.update(outcome=CampaignOutcome.AUTO.value, checked_at=now)
+            if (decision.status.value, decision.segment.value, decision.reason) != (before, row.segment, row.status_reason):
+                values.update(status=decision.status.value, segment=decision.segment.value, status_reason=decision.reason)
+            if not values:
+                continue
+            values["updated_at"] = now
+            result = await session.execute(
+                sa.update(CampaignContact)
+                .where(CampaignContact.id == row.id, CampaignContact.status == before)
+                .values(**values)
+            )
+            changed += int(bool(result.rowcount) and decision.status.value != before)
+        await session.commit()
+    if changed:
+        log.info("campaign_autochecked", count=changed)
+    return changed
 
 
 # --------------------------------------------------------------------------- #
@@ -660,7 +732,7 @@ async def draft(deps: Any, *, kb: Any, settings: Any) -> int:
 
     written = 0
     for contact_id, brief, outcome in briefs:
-        sport = other_sport(brief) if outcome is None else None
+        sport = other_sport(brief) if outcome in (None, CampaignOutcome.AUTO.value) else None
         if sport is not None:
             # Человек этот контакт ещё не смотрел: отметка «писать можно» снимет вопрос.
             async with deps.sessionmaker() as session:
@@ -1359,6 +1431,7 @@ __all__ = [
     "STARTED_BY_MANAGER",
     "STARTED_BY_NUDGES",
     "TASK_NAME",
+    "autocheck",
     "campaign_cron",
     "collect",
     "day_start",

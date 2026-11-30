@@ -215,3 +215,4 @@ pre.raw { background: var(--bg); border: 1px solid var(--line); border-radius: 8
 .campaign-list details.outcome summary { list-style: none; cursor: pointer; }
 .campaign-list details.outcome summary::-webkit-details-marker { display: none; }
 .campaign-list details.outcome form > * { display: block; margin: 6px 0 0; }
+.campaign-list .tag.status { background: var(--warn-soft); color: var(--warn); border-color: transparent; }

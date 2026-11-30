@@ -28,6 +28,7 @@ from app.campaign.contacts import (
     Decision,
     apply_outcome,
     apply_result,
+    auto_decision,
     initial_decision,
     reconcile,
 )
@@ -373,13 +374,16 @@ class CampaignStore:
                         decision = self._settle(
                             initial_decision(item.segment, check_required=item.check_required), known, now, None, report
                         )
+                        decision, auto = self._auto(decision, known, item.trial_info, item.payment_info, now)
+                        if auto:
+                            values.update(outcome=CampaignOutcome.AUTO.value, checked_at=stamp)
                         self._insert(conn, item, values, decision, known.conversation_id, stamp)
                         report.added += 1
                         continue
                     # Без отметки человека статус — вывод из файла, и новый файл его пересчитывает:
                     # «текущий диалог» прошлого разбора в новом мог стать «интерес затих».
                     # Исключение по боту (сотрудник, «купил») сверка тут же вернёт.
-                    fresh = current["outcome"] is None and current["status"] in (
+                    fresh = current["outcome"] in (None, CampaignOutcome.AUTO.value) and current["status"] in (
                         CampaignStatus.NEEDS_CHECK.value,
                         CampaignStatus.READY.value,
                         CampaignStatus.EXCLUDED.value,
@@ -387,6 +391,10 @@ class CampaignStore:
                     if fresh:
                         decision = self._settle(
                             initial_decision(item.segment, check_required=item.check_required), known, now, None, report
+                        )
+                        decision, auto = self._auto(decision, known, item.trial_info, item.payment_info, now)
+                        values.update(
+                            outcome=CampaignOutcome.AUTO.value if auto else None, checked_at=stamp if auto else None
                         )
                         report.updated += 1
                     else:
@@ -429,6 +437,20 @@ class CampaignStore:
         if (adjusted.status, adjusted.segment) != (decision.status, decision.segment):
             report.reconciled += 1
         return adjusted
+
+    @staticmethod
+    def _auto(
+        decision: Decision, known: BotFacts, trial_info: str | None, payment_info: str | None, now: datetime
+    ) -> tuple[Decision, bool]:
+        """«Проверить исход» по данным (владелец, 30.11.2026). ``True`` — статус поставили данные.
+
+        Только для «проверить»: остальные решения (можно писать, не пишем, исключён ботом) уже
+        приняты и данными не переписываются.
+        """
+        if decision.status is not CampaignStatus.NEEDS_CHECK:
+            return decision, False
+        auto = auto_decision(decision.segment, known, trial_info=trial_info, payment_info=payment_info, now=now)
+        return auto, auto.status is not CampaignStatus.NEEDS_CHECK
 
     def _insert(
         self,
@@ -479,6 +501,19 @@ class CampaignStore:
         decision = reconcile(
             _status(row["status"]), _segment(row["segment"]), known, now=now, checked_at=_parse_ts(row["checked_at"])
         )
+        current = Decision(_status(row["status"]), _segment(row["segment"]), row["status_reason"])
+        if row["outcome"] in (None, CampaignOutcome.AUTO.value) and (decision or current).status is CampaignStatus.NEEDS_CHECK:
+            # Исход человек не отмечал — статус по данным разбора, как у фонового прохода бота.
+            auto, by_data = self._auto(decision or current, known, row["trial_info"], row["payment_info"], now)
+            if by_data:
+                conn.execute(
+                    f"UPDATE {TABLE} SET status = ?, segment = ?, status_reason = ?, outcome = ?, checked_at = ?,"
+                    " updated_at = ? WHERE id = ?",
+                    (auto.status.value, auto.segment.value, auto.reason, CampaignOutcome.AUTO.value, _stamp(now),
+                     _stamp(now), row["id"]),
+                )
+                return int((auto.status.value, auto.segment.value) != (row["status"], row["segment"]))
+            decision = auto
         if decision is None or (
             decision.status.value == row["status"]
             and decision.segment.value == row["segment"]
@@ -705,10 +740,10 @@ class CampaignStore:
             with self._write() as conn:
                 marks = ", ".join("?" for _ in _STOPPABLE)
                 changed = conn.execute(
-                    f"UPDATE {TABLE} SET status = ?, status_reason = ?, updated_at = ?"
+                    f"UPDATE {TABLE} SET status = ?, status_reason = ?, outcome = ?, checked_at = ?, updated_at = ?"
                     f" WHERE id = ? AND status IN ({marks})",
-                    (CampaignStatus.EXCLUDED.value, "Больше не писать — решение администратора", _stamp(now),
-                     contact_id, *_STOPPABLE),
+                    (CampaignStatus.EXCLUDED.value, "Больше не писать — решение администратора",
+                     CampaignOutcome.STOP.value, _stamp(now), _stamp(now), contact_id, *_STOPPABLE),
                 ).rowcount
         except sqlite3.Error as exc:
             _log.error("campaign_stop_failed", error=str(exc))

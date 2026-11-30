@@ -49,6 +49,14 @@ def _status(cfg: Any, contact_id: str) -> tuple[str, str | None]:
         return conn.execute("SELECT status, status_reason FROM campaign_contact WHERE id = ?", (contact_id,)).fetchone()
 
 
+def _group(page: str, key: str) -> str:
+    """Группа списка: от её заголовка до следующего (пустые группы на странице не показываются)."""
+    start = page.index(f'id="{key}"')
+    rest = [page.find(f'id="{other}"', start + 1) for other in ("write", "check", "waiting", "answered", "closed")]
+    rest = [index for index in rest if index > start]
+    return page[start:min(rest)] if rest else page[start:]
+
+
 def _raw(cfg: Any, name: str) -> Any:
     return yaml.safe_load((cfg.kb_dir / name).read_text(encoding="utf-8"))
 
@@ -63,18 +71,20 @@ def test_the_touches_tab_shows_who_waits_and_when(client: Any, sandbox: Any) -> 
              summary="Писал боту: ребёнку 8 лет. На дожим не ответил.")
     _contact(sandbox, "77015550942", winback_since=_ts(now - 31 * DAY), winback_step=0, started_by="manager",
              segment="faded")
-    _contact(sandbox, "77015550943", status="sent", sent_at=_ts(now - DAY))
+    _contact(sandbox, "77015550943", status="sent", sent_at=_ts(now - DAY), segment="faded")
 
+    # Две вкладки (30.11): старые чаты — отдельно, собранные ботом после дожима — отдельно.
     page = client.get("/campaign/").get_data(as_text=True)
-    waiting = page[page.index('id="waiting"'):page.index('id="answered"')]
+    waiting = _group(page, "waiting")
+    assert "Старые чаты (2)" in page and "После дожима бота (1)" in page
+    assert "77015550942" in waiting and "77015550943" in waiting and "77015550941" not in page
+    assert "касание 0 из 3" in waiting and "первое сообщение — администратор" in waiting and "пора" in waiting
 
-    assert "Ждём ответа (3)" in page
-    assert all(phone in waiting for phone in ("77015550941", "77015550942", "77015550943"))
-    assert "касание 1 из 3" in waiting and "касание 0 из 3" in waiting
-    assert "Не ответил на дожим бота" in waiting and "первое сообщение — администратор" in waiting
-    # Кому раньше — тот выше: второму касание уже пора (31 день от тишины), первому — через 50 дней.
-    assert waiting.index("77015550942") < waiting.index("77015550941")
-    assert "пора" in waiting
+    nudges = client.get("/campaign/?view=nudges").get_data(as_text=True)
+    waiting = _group(nudges, "waiting")
+    assert 'id="write"' not in nudges and "Никого" not in nudges, "пустые группы не показываются"
+    assert "77015550941" in waiting and "77015550942" not in nudges
+    assert "касание 1 из 3" in waiting and "Не ответил на дожим бота" in waiting
     # Открыть чат можно и с тем, кто ждёт касания, — без заготовки: круг уже идёт.
     assert "send?phone=77015550941" in waiting and "send?phone=77015550941&amp;text=" not in waiting
 
@@ -279,15 +289,16 @@ def test_do_not_write_from_the_list_and_bring_back(client: Any, sandbox: Any) ->
     assert "+7 701 555 09 49" in page[page.index('id="closed"'):]
 
     client.post(f"/campaign/{contact}/restore", data={"back": "list"})
-    assert _status(sandbox, contact)[0] == "needs_check"
+    assert _status(sandbox, contact)[0] == "ready", "«Вернуть в «Написать»» — статус снова по данным"
 
 
 def test_every_client_in_the_list_has_a_whatsapp_button(client: Any, sandbox: Any) -> None:
-    """Владелец 30.11.2026: «сделай такие кнопки везде, где проверить исход тоже».
+    """Владелец 30.11.2026: кнопка WhatsApp — у всех; но «Написать» — только те, кто не отвечал.
 
-    У «проверить исход» — кнопка с готовым текстом, итог прошлой переписки и отметки исхода
-    рядом; у ответивших и у «не пишем» — «Открыть чат» без заготовки.
+    «Проверить исход» (дошёл до пробного или счёта — мог уже оплатить) — отдельно, свёрнутой
+    группой «под вопросом»: без готового текста, с итогом переписки и отметками исхода.
     """
+    write = _contact(sandbox, "77015550950", status="ready", segment="faded")
     check = _contact(sandbox, "77015550951", status="needs_check", segment="booked_unknown",
                      summary="Записались на пробное, пришли ли — неизвестно", check_note="Сверить исход с бухгалтером",
                      obstacle="Уезжали на каникулы")
@@ -295,21 +306,27 @@ def test_every_client_in_the_list_has_a_whatsapp_button(client: Any, sandbox: An
     _contact(sandbox, "77015550953", status="excluded", segment="current_client", status_reason="Уже занимается")
 
     page = client.get("/campaign/").get_data(as_text=True)
-    write = page[page.index('id="write"'):page.index('id="waiting"')]
+    writing = _group(page, "write")
+    questioned = _group(page, "check")
 
-    assert "send?phone=77015550951&amp;text=" in write
-    assert "Итог переписки:" in write and "Сверить исход с бухгалтером" in write and "Уезжали на каникулы" in write
-    assert "Отметить исход" in write and "Был, не купил" in write
+    assert "send?phone=77015550950&amp;text=" in writing and "77015550951" not in writing
+    assert 'href="https://web.whatsapp.com/send?phone=77015550951"' in questioned and "&amp;text=" not in questioned
+    assert "Сверить исход с бухгалтером" in questioned and "Уезжали на каникулы" in questioned
+    assert "Отметить исход" in questioned and "Был, не купил" in questioned
     for key, phone in (("answered", "77015550952"), ("closed", "77015550953")):
         section = page[page.index(f'id="{key}"'):]
         assert f'href="https://web.whatsapp.com/send?phone={phone}"' in section, key
-    assert page.count("Открыть чат ↗") == 2
+    # Счётчик «написать» — без тех, кто под вопросом.
+    assert "Написать (1)" in page and "Пока не писать (1)" in page
 
-    # Отметка исхода прямо из списка: «был, не купил» — другой сегмент и другой текст.
+    # Отметка исхода из группы «под вопросом»: «был, не купил» — в «Написать» с текстом «после пробного».
     client.post(f"/campaign/{check}/outcome", data={"outcome": "came", "back": "list"})
     with closing(sqlite3.connect(sandbox.bot_db)) as conn, conn:
         assert conn.execute("SELECT status, segment FROM campaign_contact WHERE id = ?", (check,)).fetchone() == (
             "ready", "after_trial")
+    page = client.get("/campaign/").get_data(as_text=True)
+    assert "77015550951" in _group(page, "write")
+    assert write
 
 
 def test_the_card_of_any_client_opens_the_chat(client: Any, sandbox: Any) -> None:
@@ -320,3 +337,20 @@ def test_the_card_of_any_client_opens_the_chat(client: Any, sandbox: Any) -> Non
 
     assert "Открыть чат в WhatsApp Web" in page and "send?phone=77015550954" in page
     assert "Написать самой" not in page
+
+
+def test_do_not_write_survives_a_new_upload_of_the_file(client: Any, sandbox: Any) -> None:
+    """«Не писать» — решение человека: повторная загрузка Excel его не отменяет."""
+    from tests.test_campaign import _row, _upload
+
+    _upload(client, [_row("77015550955", "После пробного / бесплатного курса")])
+    with closing(sqlite3.connect(sandbox.bot_db)) as conn, conn:
+        contact = conn.execute("SELECT id FROM campaign_contact WHERE chat_id = '77015550955'").fetchone()[0]
+    assert _status(sandbox, contact)[0] == "ready"
+
+    client.post(f"/campaign/{contact}/stop", data={"back": "list"})
+    _upload(client, [_row("77015550955", "После пробного / бесплатного курса")])
+
+    assert _status(sandbox, contact)[0] == "excluded"
+    page = client.get(f"/campaign/{contact}").get_data(as_text=True)
+    assert "«Не писать»" in page

@@ -41,13 +41,14 @@ _log = get_logger(__name__)
 #: ключ (он же якорь на странице), заголовок, статусы. Первое сообщение пишет администратор
 #: сама, поэтому отдельные вкладки проверки, черновиков и одобрения больше не нужны.
 GROUPS: Final[tuple[tuple[str, str, tuple[str, ...]], ...]] = (
+    # Кому писать: статус проставлен по данным разбора или человеком (владелец 30.11.2026:
+    # «сразу проставить статусы на основе данных», «оплатил» уходит в «не пишем»).
     (
         "write",
         "Написать",
         tuple(
             status.value
             for status in (
-                CampaignStatus.NEEDS_CHECK,
                 CampaignStatus.READY,
                 CampaignStatus.DRAFT,
                 CampaignStatus.APPROVED,
@@ -55,6 +56,10 @@ GROUPS: Final[tuple[tuple[str, str, tuple[str, ...]], ...]] = (
             )
         ),
     ),
+    # Пока не писать — у каждого причина: пробное впереди, свежий разговор с ботом,
+    # администратор в диалоге, разбор не понял переписку. Статусы остальным ставят данные
+    # (``auto_decision``); как причина пройдёт, бот сам перенесёт контакт в «Написать».
+    ("check", "Пока не писать", (CampaignStatus.NEEDS_CHECK.value,)),
     (
         "waiting",
         "Ждём ответа",
@@ -70,6 +75,16 @@ GROUPS: Final[tuple[tuple[str, str, tuple[str, ...]], ...]] = (
     ),
     ("closed", "Не пишем", (CampaignStatus.EXCLUDED.value, CampaignStatus.OPTED_OUT.value)),
 )
+
+#: Вкладки (владелец 30.11.2026: «то, что бот уже собирает по дожиму, — в отдельную вкладку»).
+VIEWS: Final[dict[str, str]] = {
+    "chats": "Старые чаты",
+    "nudges": "После дожима бота",
+}
+
+#: Как показать отметку исхода: кнопки — из ``OUTCOME_TITLES``, а «по данным» и «не писать»
+#: ставит не кнопка исхода.
+OUTCOME_LABELS: Final[dict[str, str]] = {}
 
 #: Кому кнопка «WhatsApp ↗» предлагает написать первым: там сообщение администратора с
 #: номера бота начинает круг, и дальше разговор ведёт бот (``app.campaign.manual``).
@@ -149,6 +164,9 @@ OUTCOME_TITLES: Final[dict[str, str]] = {
 }
 
 
+OUTCOME_LABELS.update(OUTCOME_TITLES, auto="по данным разбора (автоматически)", stop="«Не писать»")
+
+
 def _store() -> CampaignStore:
     cfg = config()
     return CampaignStore(cfg.bot_db, tz=cfg.timezone, silent_numbers=_silent_numbers())
@@ -182,9 +200,12 @@ def index() -> Any:
     """
     store = _store()
     segment = text(request.args, "segment")
+    view = choice(request.args, "view", VIEWS, default="chats")
     funnel = store.funnel(since=_day_start())
     every = tuple(status for _, _, statuses in GROUPS for status in statuses)
-    contacts = store.contacts(statuses=every, segment=segment, limit=5000)
+    everyone = store.contacts(statuses=every, segment=segment, limit=5000)
+    views = {key: [c for c in everyone if _view_of(c) == key] for key in VIEWS}
+    contacts = views[view]
     days = _winback_days()
     touches = {c.id: _touch_plan(c, days) for c in contacts if c.status == CampaignStatus.WINBACK.value}
     kb = _kb_or_none()
@@ -199,6 +220,8 @@ def index() -> Any:
     return render_template(
         "campaign.html",
         ready=store.ready,
+        view=view,
+        views={key: (title, len(views[key])) for key, title in VIEWS.items()},
         groups=groups,
         prefill={c.id: _prefill(c, kb) for c in contacts if c.status in GROUPS[0][2]},
         total=funnel.total,
@@ -217,6 +240,11 @@ def index() -> Any:
         outcome_titles=OUTCOME_TITLES,
         sheets=IMPORTABLE_SHEETS,
     )
+
+
+def _view_of(contact: ContactRow) -> str:
+    """Вкладка контакта: старые чаты из разбора или те, кого бот собрал после дожима."""
+    return "nudges" if contact.started_by == "nudges" or contact.segment == "after_nudges" else "chats"
 
 
 def _kb_or_none() -> Any:
@@ -521,11 +549,13 @@ def show(contact_id: str) -> Any:
         startable=STARTABLE,
         started_titles=STARTED_TITLES,
         whatsapp_web=WHATSAPP_WEB,
+        view=_view_of(contact),
         tab=_tab_of(contact.status),
         segment_titles=SEGMENT_TITLES,
         status_titles=STATUS_TITLES,
         status_tones=STATUS_TONES,
         outcome_titles=OUTCOME_TITLES,
+        outcome_labels=OUTCOME_LABELS,
         result_titles=RESULT_TITLES,
         max_chars=MAX_MESSAGE_CHARS,
     )
@@ -661,7 +691,7 @@ def restore(contact_id: str) -> Any:
 
 
 def _tab_of(status: str) -> str:
-    """Группа единого списка, где виден контакт в этом статусе (якорь на странице)."""
+    """Группа списка, где виден контакт в этом статусе (якорь на странице)."""
     return next((key for key, _, statuses in GROUPS if status in statuses), "write")
 
 
@@ -695,7 +725,8 @@ def _flash_result(done: str, contact: ContactRow, *, expected: str) -> None:
 def _back(contact_id: str) -> Any:
     """Назад туда, откуда нажали: в карточку или в ту же вкладку списка."""
     if text(request.form, "back") == "list":
-        return redirect(url_for("campaign.index", segment=text(request.form, "segment") or None))
+        return redirect(url_for("campaign.index", segment=text(request.form, "segment") or None,
+                                view=text(request.form, "view") or None))
     return redirect(url_for("campaign.show", contact_id=contact_id))
 
 

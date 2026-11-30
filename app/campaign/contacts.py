@@ -34,6 +34,7 @@ __all__ = [
     "Progress",
     "apply_outcome",
     "apply_result",
+    "auto_decision",
     "initial_decision",
     "next_touch_at",
     "progress",
@@ -102,6 +103,10 @@ class CampaignOutcome(str, Enum):
     LATER = "later"            # написать позже, с даты
     REFUSED = "refused"        # отказался
     NOT_CLIENT = "not_client"  # сотрудник, служебный или чужой номер
+    #: Не человек, а данные: статус проставлен по разбору и базе бота (:func:`auto_decision`).
+    AUTO = "auto"
+    #: «Не писать» из списка: решение человека, повторная загрузка файла его не отменяет.
+    STOP = "stop"
 
 
 class CampaignResult(str, Enum):
@@ -334,6 +339,94 @@ def reconcile(
             f"Писал боту {_local_day(facts.last_inbound_at)}, уже после проверки — проверить заново",
         )
     return None
+
+
+#: «Сообщил об оплате» в колонке «Оплата по переписке» — единственное, что разбор знает об
+#: оплате наверняка. «Оплата неизвестна», «не оплатил» — не оплата.
+_PAID_RE: Final[re.Pattern[str]] = re.compile(
+    r"сообщил[аи]? об оплате|оплатил[аи]?\b|оплата (?:прошла|поступила|подтвержден)|оплачено", re.I
+)
+_NOT_PAID_RE: Final[re.Pattern[str]] = re.compile(r"неизвестн|не оплатил|не оплачен|не подтвержд", re.I)
+
+#: Что пишется в статусе контакта, проставленном по данным, — так его читает администратор.
+_AUTO_REASONS: Final[dict[CampaignSegment, str]] = {
+    CampaignSegment.AFTER_TRIAL: "Был на пробном; оплатил ли — неизвестно",
+    CampaignSegment.BOOKED_UNKNOWN: "Записывался на пробное; дошёл ли — неизвестно",
+    CampaignSegment.NO_SHOW: "Записывался, но отменил или не пришёл",
+    CampaignSegment.INVOICE: "Просил счёт; оплата неизвестна",
+    CampaignSegment.LATER: "Просил написать позже",
+    CampaignSegment.FORMER: "Занимался раньше",
+    CampaignSegment.FADED: "Интерес затих до записи",
+    CampaignSegment.NO_REPLY: "Школа не ответила на его вопрос",
+}
+
+
+def auto_decision(
+    segment: CampaignSegment,
+    facts: BotFacts,
+    *,
+    trial_info: str | None,
+    payment_info: str | None,
+    now: datetime,
+    recent_days: int = RECENT_DAYS,
+) -> Decision:
+    """Статус по данным разбора и базы бота — без проверки человеком (владелец, 30.11.2026).
+
+    «Проверить исход» по одному номеру — это часы работы, а разбор и бот уже знают почти
+    всё, что можно знать. Оплату разбор не знает почти ни у кого («Неизвестно»), поэтому
+    оплативший — только тот, кто «сообщил об оплате», и тот, кого бот записал как купившего.
+    Остальным статус ставится по пробному («есть текст о посещении», «записан, исход
+    неизвестен», «отмена»), а первое сообщение сегмента написано так, чтобы не обидеть и
+    того, кто уже занимается («Как ему понравилось?», «Получилось прийти?»).
+
+    Запреты базы бота — те же, что в сверке, и сильнее данных: стоп-слово, сотрудник, пробное
+    впереди, администратор в диалоге, свежая переписка с ботом. ``NEEDS_CHECK`` — пока не
+    писать (причина в ``reason``); как она пройдёт, следующий проход поставит статус сам.
+    """
+    if facts.ignored:
+        return Decision(CampaignStatus.EXCLUDED, segment, "Номер в списке исключений бота: сотрудник или рабочий чат")
+    if facts.stop_word:
+        return Decision(CampaignStatus.OPTED_OUT, segment, "Писал боту стоп-слово — больше не пишем")
+    if facts.lead_status == "converted":
+        return Decision(CampaignStatus.EXCLUDED, segment, "По заявке в боте — купил абонемент")
+    payment = payment_info or ""
+    if _PAID_RE.search(payment) and not _NOT_PAID_RE.search(payment):
+        return Decision(CampaignStatus.EXCLUDED, segment, "По переписке сообщил об оплате — уже занимается")
+    if segment in _CLOSED_SEGMENTS:
+        return Decision(CampaignStatus.EXCLUDED, segment, _CLOSED_SEGMENTS[segment])
+    if facts.lead_status == "trial_booked" and facts.trial_at is not None:
+        day = _local_day(facts.trial_at)
+        if facts.trial_at > now:
+            return Decision(
+                CampaignStatus.NEEDS_CHECK, CampaignSegment.BOOKED_UNKNOWN,
+                f"Записан ботом на пробное {day} — напишем после него",
+            )
+        return Decision(
+            CampaignStatus.READY, CampaignSegment.BOOKED_UNKNOWN,
+            f"Записан ботом на пробное {day}; дошёл ли — неизвестно",
+        )
+    if facts.human_pause:
+        return Decision(CampaignStatus.NEEDS_CHECK, segment, "В диалоге с ботом сейчас отвечает администратор")
+    if facts.last_activity_at is not None and now - facts.last_activity_at < timedelta(days=recent_days):
+        return Decision(
+            CampaignStatus.NEEDS_CHECK, segment,
+            f"Переписывался с ботом {_local_day(facts.last_activity_at)} — разговор свежий, ведёт бот",
+        )
+    if segment in (CampaignSegment.UNCLEAR, CampaignSegment.UNKNOWN):
+        return Decision(
+            CampaignStatus.NEEDS_CHECK, segment,
+            "Разбор не понял переписку (голосовые, вложения) — посмотрите чат и отметьте исход",
+        )
+    trial = (trial_info or "").lower().replace("ё", "е")
+    refined = segment
+    if segment is not CampaignSegment.INVOICE:
+        if "отмен" in trial or "неявк" in trial:
+            refined = CampaignSegment.NO_SHOW
+        elif "посещени" in trial:
+            refined = CampaignSegment.AFTER_TRIAL
+        elif "записан" in trial:
+            refined = CampaignSegment.BOOKED_UNKNOWN
+    return Decision(CampaignStatus.READY, refined, _AUTO_REASONS.get(refined, "Статус по данным разбора"))
 
 
 def apply_outcome(

@@ -50,7 +50,7 @@
   <div class="metric">
     <div class="value">{{ to_write }}</div>
     <div class="label">написать</div>
-    <div class="sub">из них не доставлено ботом: {{ funnel.count('undelivered') }}</div>
+    <div class="sub">статус по данным · пока не писать: {{ funnel.count('needs_check') }}</div>
   </div>
   <div class="metric">
     <div class="value">{{ funnel.count('sent', 'winback', 'no_answer') }}</div>
@@ -86,10 +86,16 @@
 </details>
 
 <div class="toolbar">
-  {% for group in groups %}<a class="btn small" href="#{{ group.key }}">{{ group.title }} ({{ group.contacts | length }})</a>{% endfor %}
+  {% for key, (title, count) in views.items() %}
+    <a class="btn {{ 'primary' if key == view }}" href="{{ url_for('campaign.index', view=key) }}">{{ title }} ({{ count }})</a>
+  {% endfor %}
   <span class="mini">Всего в списке: {{ total }}</span>
+</div>
+<div class="toolbar">
+  {% for group in groups if group.contacts %}<a class="btn small" href="#{{ group.key }}">{{ group.title }} ({{ group.contacts | length }})</a>{% endfor %}
   {% if segments %}
   <form method="get" class="inline">
+    <input type="hidden" name="view" value="{{ view }}">
     <select name="segment">
       <option value="">все сегменты</option>
       {% for value, count in segments %}
@@ -101,44 +107,39 @@
   {% endif %}
 </div>
 
-{% macro who(c) %}
+{% macro who(c, segment_line=True) %}
   <a href="{{ url_for('campaign.show', contact_id=c.id) }}"><strong>{{ c.parent_name or c.wa_name or 'Без имени' }}</strong></a>
   <div class="mini nowrap">{{ c.phone }}</div>
   {% if c.child_name %}<div class="mini">ребёнок: {{ c.child_name }}</div>{% endif %}
-  <div class="mini">{{ segment_titles.get(c.segment, c.segment) }}</div>
+  {% if segment_line %}<div class="mini">{{ segment_titles.get(c.segment, c.segment) }}</div>{% endif %}
   {% if c.started_by and not (c.started_by == 'nudges' and c.segment == 'after_nudges') %}<div class="mini">{{ started_titles.get(c.started_by, c.started_by) }}</div>{% endif %}
   {% if c.conversation_id %}<div class="mini"><a href="{{ url_for('clients.show', conv_id=c.conversation_id) }}">переписка с ботом</a></div>{% endif %}
 {% endmacro %}
 
-{% macro back() %}<input type="hidden" name="back" value="list"><input type="hidden" name="segment" value="{{ segment }}">{% endmacro %}
+{% macro back() %}<input type="hidden" name="back" value="list"><input type="hidden" name="segment" value="{{ segment }}"><input type="hidden" name="view" value="{{ view }}">{% endmacro %}
 
-<div class="card">
-<table class="campaign-list">
-  <thead><tr><th>Клиент</th><th>Что сейчас</th><th style="width:42%">Сообщение</th><th></th></tr></thead>
-  <tbody>
-  {% for group in groups %}
-    <tr class="group-row" id="{{ group.key }}"><th colspan="4">{{ group.title }} — {{ group.contacts | length }}
-      <span class="mini">
-        {% if group.key == 'write' %}Нажмите «WhatsApp Web ↗»: откроется чат на номере бота с этим текстом — поправьте и отправьте. Бот увидит и дальше поведёт разговор сам.
-        {% elif group.key == 'waiting' %}Бот сам напомнит через 3 дня, потом напишет через месяц, три и полгода. Ответит клиент — разговор ведёт бот.
-        {% elif group.key == 'answered' %}Разговор ведёт бот; записи на пробное — во вкладке «Заявки».
-        {% else %}Уже занимаются, отказались, попросили не писать или вы нажали «Не писать».{% endif %}
-      </span></th></tr>
-    {% for c in group.contacts %}
+{% macro row(c, gkey) %}
     {% set text = prefill.get(c.id, '') %}
     <tr>
-      <td>{{ who(c) }}</td>
+      <td>{{ who(c, gkey not in ('write', 'check')) }}</td>
       <td class="mini">
-        {% if group.key == 'write' %}
+        {% if gkey == 'write' %}
+          <div><span class="tag status">{{ segment_titles.get(c.segment, c.segment) }}</span></div>
+          {% if c.outcome == 'auto' %}<div>статус по данным разбора</div>{% endif %}
           {% if c.status == 'undelivered' %}<span class="tag bad">бот не смог доставить</span>
           {% elif c.status == 'approved' %}<span class="tag">одобрено для рассылки</span>
           {% elif c.status == 'ready' %}<span class="tag warn">черновик пишется</span>{% endif %}
-          {% if c.status_reason and c.status in ('needs_check', 'undelivered') %}<div class="warn-text">{{ c.status_reason }}</div>{% endif %}
+          {% if c.status_reason and c.status == 'undelivered' %}<div class="warn-text">{{ c.status_reason }}</div>{% endif %}
           {% if c.delivery_error %}<div>Ответ Wazzup: {{ c.delivery_error | truncate(220) }}</div>{% endif %}
           {% if c.not_before %}<div>писать не раньше {{ c.not_before | dt('%d.%m.%Y') }}</div>{% endif %}
           {% if c.summary %}<div><b>Итог переписки:</b> {{ c.summary | truncate(220) }}</div>{% endif %}
           {% if c.obstacle %}<div><b>Препятствие:</b> {{ c.obstacle | truncate(120) }}</div>{% endif %}
-          {% if c.check_note and c.status == 'needs_check' %}<div><b>Что проверить:</b> {{ c.check_note | truncate(160) }}</div>{% endif %}
+                    {% if c.last_contact_at %}<div>последний раз писал {{ c.last_contact_at | ago }}</div>{% endif %}
+        {% elif gkey == 'check' %}
+          <div><span class="tag status">{{ segment_titles.get(c.segment, c.segment) }}</span></div>
+          {% if c.status_reason %}<div class="warn-text">{{ c.status_reason }}</div>{% endif %}
+          {% if c.check_note %}<div>{{ c.check_note | truncate(200) }}</div>{% endif %}
+          {% if c.not_before %}<div>писать не раньше {{ c.not_before | dt('%d.%m.%Y') }}</div>{% endif %}
           {% if c.last_contact_at %}<div>последний раз писал {{ c.last_contact_at | ago }}</div>{% endif %}
         {% else %}
           <span class="tag {{ status_tones.get(c.status, 'warn') }}">{{ status_titles.get(c.status, c.status) }}</span>
@@ -149,17 +150,20 @@
         {% endif %}
       </td>
       <td>
-        {% if group.key == 'write' %}
+        {% if gkey == 'write' %}
           {% if text %}<div class="msg">{{ text }}</div>
             <div class="mini">{% if c.approved_text %}одобренный текст{% elif c.draft_text %}черновик бота по прошлой переписке{% else %}заготовка для этого случая — поправьте под клиента{% endif %}</div>
           {% else %}<div class="mini">Текста нет — откроется пустой чат.</div>{% endif %}
+        {% elif gkey == 'check' %}
+          <div class="mini">{{ (c.summary or '—') | truncate(260) }}</div>
+          {% if c.obstacle %}<div class="mini"><b>Препятствие:</b> {{ c.obstacle | truncate(140) }}</div>{% endif %}
         {% elif c.approved_text %}
           <div class="msg mini">{{ c.approved_text }}</div>
           <div class="mini">{% if c.sent_at %}{{ 'написала администратор' if c.started_by == 'manager' else 'отправлено' }} {{ c.sent_at | dt }}{% endif %}{% if c.reminder_sent_at %} · напомнили {{ c.reminder_sent_at | dt }}{% endif %}{% if c.replied_at %} · ответил {{ c.replied_at | dt }}{% endif %}</div>
         {% elif c.summary %}<div class="mini">{{ c.summary | truncate(200) }}</div>{% endif %}
       </td>
       <td class="actions-cell">
-        {% if group.key == 'write' %}
+        {% if gkey == 'write' %}
           <a class="btn small wa" href="{{ whatsapp_web }}?phone={{ c.chat_id | urlencode }}{% if text %}&amp;text={{ text | urlencode }}{% endif %}"
              target="whatsapp-web" referrerpolicy="no-referrer"
              title="WhatsApp Web должен быть открыт под номером бота">WhatsApp Web ↗</a>
@@ -167,7 +171,7 @@
           <form method="post" action="{{ url_for('campaign.stop', contact_id=c.id) }}" class="inline">
             {{ back() }}<button class="btn small" type="submit" title="Уже занимается, отказался, не клиент">Не писать</button>
           </form>
-          {% if c.status in ('needs_check', 'ready', 'draft', 'approved') %}
+          {% if c.status in ('ready', 'draft', 'approved') %}
           <details class="outcome">
             <summary class="btn small">Отметить исход ▾</summary>
             <form method="post" action="{{ url_for('campaign.outcome', contact_id=c.id) }}">
@@ -182,11 +186,21 @@
           {# Открыть чат можно с любым клиентом списка — без заготовки: разговор уже был. #}
           <a class="btn small wa" href="{{ whatsapp_web }}?phone={{ c.chat_id | urlencode }}" target="whatsapp-web"
              referrerpolicy="no-referrer" title="Открыть чат на номере бота">Открыть чат ↗</a>
-          {% if group.key == 'waiting' %}
+          {% if gkey == 'check' %}
+          <details class="outcome">
+            <summary class="btn small">Отметить исход ▾</summary>
+            <form method="post" action="{{ url_for('campaign.outcome', contact_id=c.id) }}">
+              {{ back() }}
+              {% for value in ('bought', 'came', 'no_show', 'write', 'refused') %}
+                <button class="btn small" type="submit" name="outcome" value="{{ value }}">{{ outcome_titles[value] }}</button>
+              {% endfor %}
+            </form>
+          </details>
+          {% elif gkey == 'waiting' %}
           <form method="post" action="{{ url_for('campaign.stop', contact_id=c.id) }}" class="inline">
             {{ back() }}<button class="btn small" type="submit" title="Ни напоминания, ни касаний">Больше не писать</button>
           </form>
-          {% elif group.key == 'closed' and c.status != 'opted_out' %}
+          {% elif gkey == 'closed' and c.status != 'opted_out' %}
           <form method="post" action="{{ url_for('campaign.restore', contact_id=c.id) }}" class="inline">
             {{ back() }}<button class="btn small" type="submit">Вернуть в «Написать»</button>
           </form>
@@ -194,13 +208,32 @@
         {% endif %}
       </td>
     </tr>
-    {% else %}
-    <tr><td colspan="4" class="empty">{{ 'Список пуст — загрузите Excel разбора' if not total else 'Никого' }}</td></tr>
+{% endmacro %}
+
+<div class="card">
+<table class="campaign-list">
+  <thead><tr><th>Клиент</th><th>Что сейчас</th><th style="width:42%">Сообщение</th><th></th></tr></thead>
+  <tbody>
+  {% for group in groups if group.contacts %}
+    <tr class="group-row" id="{{ group.key }}"><th colspan="4">{{ group.title }} — {{ group.contacts | length }}
+      <span class="mini">
+        {% if group.key == 'write' %}Нажмите «WhatsApp Web ↗»: откроется чат на номере бота с этим текстом — поправьте и отправьте. Бот увидит и дальше поведёт разговор сам.
+        {% elif group.key == 'waiting' %}Бот сам напомнит через 3 дня, потом напишет через месяц, три и полгода. Ответит клиент — разговор ведёт бот.
+        {% elif group.key == 'answered' %}Разговор ведёт бот; записи на пробное — во вкладке «Заявки».
+        {% elif group.key == 'check' %}Причина у каждого: пробное ещё впереди, сейчас переписывается с ботом или с администратором. Пройдёт — бот сам перенесёт в «Написать».
+        {% else %}Уже занимаются, отказались, попросили не писать или вы нажали «Не писать».{% endif %}
+      </span></th></tr>
+    {% for c in group.contacts %}
+    {{ row(c, group.key) }}
     {% endfor %}
+  {% else %}
+    <tr><td colspan="4" class="empty">{% if not total %}Список пуст — загрузите Excel разбора{% elif view == 'nudges' %}Пока никого: сюда бот сам переносит тех, кто не ответил на его дожим.{% else %}В этой вкладке никого{% endif %}</td></tr>
   {% endfor %}
   </tbody>
 </table>
 </div>
+
+
 
 <script>
   // «Скопировать текст» — запасной путь, если WhatsApp Web не подставил сообщение сам.
