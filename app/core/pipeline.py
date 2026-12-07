@@ -63,6 +63,7 @@ from app.core import (
     pause,
     postcheck,
 )
+from app.core import handoff
 from app.core import session as conv_session
 from app.kb.models import FAQ_TOPICS, Gym, KBSnapshot, min_accepted_age
 from app.kb import render
@@ -497,8 +498,12 @@ class _Services:
         self.lead_id = lead_id
         return lead_id
 
-    async def notify_manager(self, card: ManagerCard) -> None:
-        """Карточка администратору — тем же путём через outbox, что и ответ клиенту."""
+    async def notify_manager(self, card: ManagerCard, *, also_to: Sequence[str] = ()) -> None:
+        """Карточка администратору — тем же путём через outbox, что и ответ клиенту.
+
+        ``also_to`` — кому ещё (рабочий номер на случай сбоя, :mod:`app.core.handoff`):
+        адресат, который и так получает карточки, второй копии не получает.
+        """
         from app.notify.manager import build_manager_message
 
         self.cards.append(card)
@@ -519,6 +524,15 @@ class _Services:
         sent = False
         for target in targets or (None,):
             message = build_manager_message(card, settings=owner, to=target)
+            if message is not None:
+                await self._enqueue(message, to_client=False)
+                sent = True
+        known = set(targets) or set(notify_targets(owner.manager_notify_target or ""))
+        for extra in also_to:
+            if extra in known:
+                continue
+            known.add(extra)
+            message = build_manager_message(card, settings=owner, to=extra)
             if message is not None:
                 await self._enqueue(message, to_client=False)
                 sent = True
@@ -1290,12 +1304,18 @@ async def _run_turn(
                 # так ответит каждому. Карточка эскалации об этом не скажет —
                 # администратор видит в ней только «нужен живой ответ» и не
                 # знает, что чинить. Повторы подавляются на 15 минут.
+                # Карточка тревоги обрезает текст (``MAX_QUESTION_CHARS``): главное — в
+                # начале. Прежний длинный текст терялся на «бот отвечает…», и адрес
+                # пополнения до владельца не доходил.
+                work = handoff.client_phone(_owner_settings(deps))
                 await _alert(
                     deps,
-                    "Модель Gemini не отвечает: кончились оплаченные кредиты или "
-                    "исчерпана квота ключа. Пока счёт не пополнен, бот отвечает "
-                    "клиентам только карточками из базы знаний и зовёт администратора. "
-                    "Пополнить: ai.studio → Projects → Billing.",
+                    "Кончились лимиты или оплаченные кредиты Gemini. Пополнить: ai.studio → Billing. "
+                    + (
+                        f"Пока — клиентам даю номер {work}, карточки туда."
+                        if work
+                        else "Пока — отвечаю карточками и зову администратора."
+                    ),
                     code="llm_quota",
                 )
             decision = await _degrade(
@@ -1309,6 +1329,7 @@ async def _run_turn(
                 text=text,
                 reason_code=f"llm_failed:{code}",
                 intents=intents,
+                outage=True,
                 pause_reason=PauseReason.LLM_FAILURE,
                 correlation_id=correlation_id,
                 now=now,
@@ -2021,8 +2042,11 @@ async def _escalate_turn(
     now: datetime,
     guard_flags: Sequence[GuardFlag] = (),
     body: str | None = None,
+    also_to: Sequence[str] = (),
 ) -> PipelineDecision:
     """Передаёт диалог человеку: фраза клиенту, карточка администратору, пауза.
+
+    ``also_to`` — дополнительные адресаты карточки (рабочий номер при сбое).
 
     ``body`` — готовый текст вместо строки i18n по ключу ``key``. Так уходит
     карточка из базы знаний, когда модель недоступна, а ответ на вопрос в KB
@@ -2046,7 +2070,7 @@ async def _escalate_turn(
         now=now,
         conversation_id=conv.id,
     )
-    await services.notify_manager(card)
+    await services.notify_manager(card, also_to=also_to)
     await _remember_lead(deps, db, services, conv, inbound, kb=kb, lang=lang, text=text, now=now)
     minutes = pause.pause_minutes_for(pause_reason, deps.settings)
     if reason is EscalationReason.CHILD_WRITING:
@@ -2099,8 +2123,13 @@ async def _pending_turn(
     now: datetime,
     correlation_id: str,
     guard_flags: Sequence[GuardFlag] = (),
+    key: str = TEXT_PENDING,
+    params: dict[str, object] | None = None,
 ) -> PipelineDecision:
-    """Ответ, пока вопрос диалога уже у администратора: без второй карточки и повтора."""
+    """Ответ, пока вопрос диалога уже у администратора: без второй карточки и повтора.
+
+    ``key``/``params`` — другая строка, например с рабочим номером при сбое.
+    """
     try:
         last = (await repo_message.sent_texts(db, conv.id, limit=1) or [""])[0]
     except Exception as exc:  # noqa: BLE001 - лучше сказать лишний раз, чем упасть
@@ -2108,10 +2137,12 @@ async def _pending_turn(
         last = ""
     # После «передаю администратору» клиент слышит один раз «вопрос уже у него»;
     # после этого — тишина, пока человек не ответит.
-    pending = _kb_text(kb, TEXT_PENDING, lang)
+    pending = _kb_text(kb, key, lang, **(params or {}))
+    if not pending and key != TEXT_PENDING:
+        key, pending = TEXT_PENDING, _kb_text(kb, TEXT_PENDING, lang)
     repeated = bool(pending) and pending in last
-    if not repeated:
-        await _say(deps, services, conv, inbound, kb=kb, lang=lang, key=TEXT_PENDING, now=now)
+    if not repeated and pending:
+        await _enqueue_reply(deps, services, conv, inbound, lang=lang, text=pending, now=now)
     _log.info("escalation_already_open", conv_key=conv.conv_key, silent=repeated)
     return _decision(
         DecisionAction.SILENT if repeated else DecisionAction.REPLY,
@@ -2164,11 +2195,17 @@ async def _degrade(
     escalation: EscalationReason | None = None,
     key: str = TEXT_FALLBACK,
     intents: Sequence[IntentHint] = (),
+    outage: bool = False,
 ) -> PipelineDecision:
     """Модель упала или ответ не прошёл постфильтр — клиент всё равно слышит человека.
 
     Ответ модели в этом случае клиенту НЕ уходит: уходит нейтральная строка из
     ``kb/i18n.yaml``, администратор получает карточку, бот замолкает на паузу.
+
+    ``outage`` — модель не ответила вовсе (лимиты, таймаут, внешний сбой). Если в CRM
+    задан рабочий номер (:mod:`app.core.handoff`), клиент получает его вместо «ответит
+    здесь же», а на номер уходит карточка: ждать ответа в чате бота, который никто не
+    открыл, при общем сбое пришлось бы каждому.
 
     Исключение — человек уже в диалоге. Тогда молчание и есть правильный ответ:
     «передаю администратору» поверх его же сообщения выглядит так, будто бот не
@@ -2188,6 +2225,10 @@ async def _degrade(
             kb_hash=kb.kb_hash,
             correlation_id=correlation_id,
         )
+
+    owner = _owner_settings(deps)
+    phone = handoff.client_phone(owner) if outage else None
+    also_to = handoff.targets(owner) if outage else ()
 
     miss = int(conv.bot_miss_count or 0) + 1
     await repo_conversation.set_bot_miss(db, conv.id, miss)
@@ -2215,7 +2256,9 @@ async def _degrade(
             kb, intents=tuple(intents), lang=lang, scope=scope, already_sent=already_sent
         )
         if card:
-            tail = _kb_text(kb, degraded.TAIL_KEY, lang)
+            tail = (
+                _kb_text(kb, handoff.OUTAGE_TAIL, lang, phone=phone) if phone else None
+            ) or _kb_text(kb, degraded.TAIL_KEY, lang)
             body = f"{card}\n\n{tail}" if tail else card
             reason_code = f"{reason_code}+kb_card"
             _log.info(
@@ -2232,8 +2275,11 @@ async def _degrade(
         decision = await _pending_turn(
             deps, db, services, conv, inbound, kb=kb, lang=lang, now=now,
             correlation_id=correlation_id, guard_flags=guard_flags,
+            **({"key": handoff.OUTAGE_PENDING, "params": {"phone": phone}} if phone else {}),
         )
     else:
+        if body is None and phone and key == TEXT_FALLBACK:
+            body = _kb_text(kb, handoff.OUTAGE, lang, phone=phone)
         decision = await _escalate_turn(
             deps,
             db,
@@ -2250,6 +2296,7 @@ async def _degrade(
             now=now,
             guard_flags=guard_flags,
             body=body,
+            also_to=also_to,
         )
     return decision.model_copy(
         update={
@@ -2285,8 +2332,13 @@ async def _fail_safe(
     lang = Language.RU
     conv_id: UUID | None = None
     outbound: list[OutboundMessage] = []
+    owner = _owner_settings(deps)
+    phone = handoff.client_phone(owner)
     if kb is not None and normalize.is_client_inbound(inbound):
-        text = _kb_text(kb, TEXT_FALLBACK, lang)
+        # Рабочий номер задан — клиенту он, а не «ответит здесь же» (:mod:`app.core.handoff`).
+        text = (
+            _kb_text(kb, handoff.OUTAGE, lang, phone=phone) if phone else None
+        ) or _kb_text(kb, TEXT_FALLBACK, lang)
         if text:
             # Диалог ищется в отдельной транзакции: если сорвётся и она, битая
             # сессия не утащит за собой саму заглушку.
@@ -2308,6 +2360,7 @@ async def _fail_safe(
                 await _enqueue_job(deps, outbox_id, 0)
             except Exception as inner:  # noqa: BLE001
                 _log.error("fail_safe_enqueue_failed", error=type(inner).__name__)
+        await _fail_safe_handoff(deps, inbound, owner=owner, conv_id=conv_id, lang=lang)
 
     await _alert(deps, f"Пайплайн упал на входящем: {code}")
     return _decision(
@@ -2320,6 +2373,47 @@ async def _fail_safe(
         escalation=EscalationReason.LLM_FAILURE,
         correlation_id=uuid4().hex,
     )
+
+
+async def _fail_safe_handoff(
+    deps: PipelineDeps,
+    inbound: InboundMessage,
+    *,
+    owner: Settings,
+    conv_id: UUID | None,
+    lang: Language,
+) -> None:
+    """Карточка на рабочий номер, когда упал сам конвейер: клиенту уже дали этот номер.
+
+    Обычные адресаты карточек получают тревогу (``_alert``); рабочий номер — карточку
+    с клиентом, чтобы администратор мог написать ему первым. Сбой здесь только в журнал.
+    """
+    targets = handoff.targets(owner)
+    if not targets:
+        return
+    try:
+        from app.notify.manager import build_escalation_card, build_manager_message
+
+        card = build_escalation_card(
+            reason=EscalationReason.LLM_FAILURE,
+            question=inbound.text or "(без текста)",
+            lang=lang,
+            phone=inbound.phone_e164 or inbound.contact_phone,
+            channel=inbound.channel,
+            dialog_url=deps.settings.crm_dialog_url(conv_id) if conv_id is not None else None,
+            now=_utcnow(),
+            conversation_id=conv_id,
+        )
+        for target in targets:
+            message = build_manager_message(card, settings=owner, to=target)
+            if message is None:
+                continue
+            async with deps.sessionmaker() as db:
+                outbox_id = await repo_outbox.enqueue(db, message)
+                await db.commit()
+            await _enqueue_job(deps, outbox_id, 0)
+    except Exception as exc:  # noqa: BLE001 - последний рубеж не имеет права упасть
+        _log.error("fail_safe_handoff_failed", error=type(exc).__name__)
 
 
 async def _fail_safe_conversation(

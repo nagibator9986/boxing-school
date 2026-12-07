@@ -172,6 +172,9 @@ class RuntimeSettings:
     auto_greeting_texts: str = "ЖМИ ОТПРАВИТЬ\nThank you for contacting us"
     #: WhatsApp бухгалтера: ему уходят просьбы выставить счёт. Пусто — администратору.
     accountant_contact: str = ""
+    #: Рабочий номер, куда бот отправляет клиента, если сам ответить не может (сбой
+    #: Gemini или другого внешнего сервиса). Пусто — ``HANDOFF_CONTACT`` сервера.
+    handoff_contact: str = ""
     #: Рассылка «Возврат клиентов»: выключатель, сообщений в день и часы — минуты от
     #: полуночи по часам школы. Без настройки рассылка выключена всегда.
     campaign_enabled: bool = False
@@ -209,6 +212,7 @@ class RuntimeSettings:
             ignored_numbers=(values.get("ignored_numbers", "") or "").strip(),
             auto_greeting_texts=(values.get("auto_greeting_texts", "") or "").strip(),
             accountant_contact=(values.get("accountant_contact", "") or "").strip(),
+            handoff_contact=(values.get("handoff_contact", "") or "").strip(),
             campaign_enabled=_as_bool(values.get("campaign_enabled", ""), False),
             campaign_daily_limit=_as_count(values.get("campaign_daily_limit", ""), 12),
             campaign_hours=_minutes_range(values.get("campaign_hours", ""), (600, 1200)),
@@ -233,6 +237,9 @@ class RuntimeSettings:
             "ignored_numbers": self.ignored_numbers,
             "auto_greeting_texts": self.auto_greeting_texts,
         }
+        if notify_targets(self.handoff_contact):
+            # Номер из CRM важнее номера из переменных сервера: его меняет администратор.
+            update["handoff_contact"] = self.handoff_contact
         targets = notify_targets(self.lead_notify_target)
         if targets:
             # В конфигурации процесса адрес один — первый. Остальным карточка уходит

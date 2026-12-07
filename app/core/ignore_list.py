@@ -86,12 +86,18 @@ def silent_numbers(settings: Any, runtime: Any | None = None) -> frozenset[str]:
     боту с номера для заявок раньше, чем его вписали в CRM, — и номер получил бы
     «вы ещё думаете над пробной?», даже когда его вписали.
     """
-    sources = [getattr(settings, "ignored_numbers", ""), getattr(settings, "manager_notify_target", "")]
+    sources = [
+        getattr(settings, "ignored_numbers", ""),
+        getattr(settings, "manager_notify_target", ""),
+        # Рабочий номер для сбоев получает карточки с клиентами: его «принял» — не вопрос.
+        getattr(settings, "handoff_contact", ""),
+    ]
     if runtime is not None:
         sources += [
             getattr(runtime, "lead_notify_target", ""),
             getattr(runtime, "lead_notify_chat", ""),
             getattr(runtime, "accountant_contact", ""),
+            getattr(runtime, "handoff_contact", ""),
         ]
     found: set[str] = set()
     for source in sources:

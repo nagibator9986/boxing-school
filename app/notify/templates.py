@@ -93,7 +93,7 @@ _REASON_TITLE: Final[dict[EscalationReason, str]] = {
     EscalationReason.FOREIGN_LANGUAGE: "пишут не на русском и не на казахском",
     EscalationReason.REPEATED_MISS: "бот дважды не смог ответить",
     EscalationReason.POSTCHECK_FAIL: "ответ бота не прошёл проверку фактов",
-    EscalationReason.LLM_FAILURE: "сбой модели",
+    EscalationReason.LLM_FAILURE: "бот не смог ответить: сбой Gemini или внешнего сервиса",
     EscalationReason.INJECTION: "попытка подмены инструкций бота",
     EscalationReason.CHILD_WRITING: "за клавиатурой ребёнок",
     EscalationReason.OFF_TOPIC: "разговор не про школу",
@@ -161,7 +161,7 @@ def render_escalation_card(
     lines: list[str] = []
 
     _add(lines, "Телефон", format_phone(phone))
-    _add(lines, "Вопрос", _clip(question, MAX_QUESTION_CHARS))
+    _add(lines, "Вопрос", question, limit=MAX_QUESTION_CHARS)
     _add(lines, "Язык", _LANG_TITLE.get(lang, _LANG_TITLE[Language.RU]))
     _add(lines, "Причина", _REASON_TITLE.get(reason, reason.value))
     _add(lines, "Канал", f"{_CHANNEL_TITLE.get(channel, channel.value)}, {_format_dt(now)}")
@@ -180,7 +180,7 @@ def render_alert(text: str, *, code: str) -> str:
     """
     header = _header(None, "lead_card.alert")
     lines: list[str] = []
-    _add(lines, "Что случилось", _clip(text, MAX_QUESTION_CHARS))
+    _add(lines, "Что случилось", text, limit=MAX_QUESTION_CHARS)
     _add(lines, "Код", code)
     _add(lines, "Когда", _format_dt(_now()))
     return _assemble(header, lines)
@@ -216,14 +216,19 @@ def _header(kb: KBSnapshot | None, key: str) -> str:
     return first[0].strip() if first and first[0].strip() else fallback
 
 
-def _add(lines: list[str], label: str, value: str | None) -> None:
-    """Добавляет строку ``Метка: значение``; пустое значение не печатается вовсе."""
+def _add(lines: list[str], label: str, value: str | None, *, limit: int = MAX_FIELD_CHARS) -> None:
+    """Добавляет строку ``Метка: значение``; пустое значение не печатается вовсе.
+
+    ``limit`` — длиннее для вопроса клиента и текста тревоги: обрезка до общих 120
+    знаков (07.12.2026) съедала у тревоги «кончились кредиты» адрес пополнения, а у
+    вопроса клиента — его вторую половину.
+    """
     if value is None:
         return
     text = " ".join(str(value).split())
     if not text:
         return
-    lines.append(f"{label}: {_clip(text, MAX_FIELD_CHARS)}")
+    lines.append(f"{label}: {_clip(text, limit)}")
 
 
 def _assemble(header: str, lines: list[str]) -> str:

@@ -49,6 +49,8 @@ TASK_NAME: Final[str] = "process_inbound"
 
 #: Ключ i18n с честной фразой-заглушкой при сбое.
 FALLBACK_TEXT_KEY: Final[str] = "error.generic"
+#: То же с рабочим номером администратора, если он задан (:mod:`app.core.handoff`).
+OUTAGE_TEXT_KEY: Final[str] = "error.outage"
 
 #: Задержки повторов задачи, секунды. Дальше — отказ и лог.
 RETRY_DELAYS_S: Final[tuple[int, ...]] = (5, 15, 45)
@@ -139,14 +141,21 @@ async def _degrade(
     kb = _kb_or_none(deps)
     now = datetime.now(tz=timezone.utc)
 
+    phone = _handoff_phone(deps)
     for inbound in inbounds:
         lang = await _language_of(deps, inbound)
         text = None
         if kb is not None:
-            try:
-                text = kb.text(FALLBACK_TEXT_KEY, lang)
-            except Exception:  # noqa: BLE001 - ключа нет: молчим клиенту, зовём человека
-                text = None
+            # Рабочий номер задан — клиенту он (:mod:`app.core.handoff`), иначе прежняя строка.
+            for key, params in ((OUTAGE_TEXT_KEY, {"phone": phone}), (FALLBACK_TEXT_KEY, {})):
+                if key == OUTAGE_TEXT_KEY and not phone:
+                    continue
+                try:
+                    text = kb.text(key, lang, **params)
+                except Exception:  # noqa: BLE001 - ключа нет: молчим клиенту, зовём человека
+                    text = None
+                if text:
+                    break
 
         if text:
             await _enqueue(
@@ -186,10 +195,23 @@ async def _escalate(
             channel=inbound.channel,
             now=now,
         )
-        message = build_manager_message(card, settings=effective_settings(deps))
+        settings = effective_settings(deps)
+        message = build_manager_message(card, settings=settings)
         if message is not None:
             await _enqueue(deps, message)
             metrics.observe_manager_notification(card.kind)
+        # Рабочий номер на случай сбоя: клиенту его уже дали, карточка — чтобы
+        # администратор мог написать первым. Адресат карточек второй копии не получает.
+        from app.admin.runtime_settings import notify_targets
+        from app.core import handoff
+
+        primary = set(notify_targets(settings.manager_notify_target or ""))
+        for target in handoff.targets(settings):
+            if target in primary:
+                continue
+            extra = build_manager_message(card, settings=settings, to=target)
+            if extra is not None:
+                await _enqueue(deps, extra)
         metrics.escalations_total.labels(reason=reason.value).inc()
     except Exception as exc:  # noqa: BLE001
         log.warning("degrade_escalation_failed", error=type(exc).__name__)
@@ -245,6 +267,18 @@ async def _language_of(deps: Any, inbound: InboundMessage) -> Language:
     if conv is None or not conv.lang:
         return Language.RU
     return Language.KK if conv.lang == Language.KK.value else Language.RU
+
+
+def _handoff_phone(deps: Any) -> str | None:
+    """Рабочий номер для клиента или ``None``. Сбой настроек — ``None``: прежняя строка."""
+    try:
+        from app.core import handoff
+        from app.notify.manager import effective_settings
+
+        return handoff.client_phone(effective_settings(deps))
+    except Exception as exc:  # noqa: BLE001 - деградация не имеет права упасть
+        log.warning("degrade_handoff_lookup_failed", error=type(exc).__name__)
+        return None
 
 
 def _kb_or_none(deps: Any) -> Any:

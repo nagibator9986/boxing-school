@@ -275,6 +275,11 @@ class Settings(BaseSettings):
     #: chatId менеджера в выбранном канале (для WhatsApp — только цифры, 77xxxxxxxxx).
     manager_notify_target: str | None = None
     manager_notify_channel_id: str | None = None
+    #: Рабочий номер администратора, куда бот отправляет клиента, когда сам ответить не
+    #: может: кончились лимиты Gemini, модель или другой внешний сервис не отвечает.
+    #: Перекрывается настройкой CRM «Рабочий номер, если бот не может ответить».
+    #: Номер живёт в переменных сервера и в CRM, а не в репозитории: репозиторий публичный.
+    handoff_contact: str | None = None
     work_hours: str = "10:00-20:00"
     sla_minutes: int = 30
 
