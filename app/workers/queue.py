@@ -34,6 +34,7 @@ from app.observability import metrics
 from app.types import JobQueue
 from app.workers.tasks_campaign import campaign_cron
 from app.workers.tasks_followup import followup_sweep_cron, send_followup_job
+from app.workers.tasks_resume import resume_answer_cron
 from app.workers.tasks_inbound import process_inbound_job
 from app.workers.tasks_outbound import (
     outbox_sweep_cron,
@@ -72,6 +73,11 @@ FOLLOWUP_SWEEP_MINUTES: Final[set[int]] = {0, 10, 20, 30, 40, 50}
 #: outbox. Пустой список стоит одного запроса; темп отправки задаёт сама рассылка.
 CAMPAIGN_SECOND: Final[int] = 30
 
+#: «Вернуть бота» отвечает на висящее сообщение: проход раз в полминуты, чтобы ответ
+#: пришёл почти сразу после кнопки. Секунды — мимо сметки outbox (0) и рассылки (30).
+RESUME_ANSWER_INTERVAL_S: Final[float] = 30.0
+RESUME_ANSWER_SECONDS: Final[set[int]] = {15, 45}
+
 #: Сколько раз arq повторит упавшую задачу (первая попытка + три повтора).
 MAX_TRIES: Final[int] = 4
 
@@ -90,6 +96,7 @@ _INLINE_PERIODIC: Final[tuple[tuple[str, float], ...]] = (
     ("followup_sweep_cron", 600.0),
     ("refresh_channels_cron", 900.0),
     ("campaign_cron", 60.0),
+    ("resume_answer_cron", RESUME_ANSWER_INTERVAL_S),
 )
 
 
@@ -106,6 +113,7 @@ TASKS: Final[dict[str, Callable[..., Any]]] = {
     "followup_sweep_cron": followup_sweep_cron,
     "refresh_channels_cron": refresh_channels_cron,
     "campaign_cron": campaign_cron,
+    "resume_answer_cron": resume_answer_cron,
 }
 
 
@@ -608,6 +616,8 @@ class WorkerSettings:
         cron(outbox_sweep_cron, second=0),
         # Раз в минуту: черновики, отправка и статусы «Возврата клиентов».
         cron(campaign_cron, second=CAMPAIGN_SECOND),
+        # Раз в полминуты: бота вернули в диалог — ответить на висящие сообщения клиента.
+        cron(resume_answer_cron, second=RESUME_ANSWER_SECONDS),
     ]
     on_startup = startup
     on_shutdown = shutdown

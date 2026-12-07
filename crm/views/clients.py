@@ -73,6 +73,7 @@ def show(conv_id: str) -> Any:
         nudge=_nudge_plan(bot, conv_id),
         nudge_labels=FOLLOWUP_LABELS,
         winback=_winback(client),
+        waiting=bot.waiting_since(conv_id),
     )
 
 
@@ -248,8 +249,16 @@ def resume(conv_id: str) -> Any:
     if client is None:
         flash("Такого клиента нет.", "error")
         return redirect(url_for("clients.index"))
+    waiting = bot.waiting_since(conv_id)
     if bot.resume_bot(conv_id, client.conv_key):
-        flash("Бот снова отвечает в этом диалоге.", "ok")
+        if waiting is not None:
+            flash(
+                "Бот вернулся в диалог и в течение минуты ответит на сообщение клиента, "
+                "оставшееся без ответа.",
+                "ok",
+            )
+        else:
+            flash("Бот снова отвечает в этом диалоге.", "ok")
     else:
         flash("Не получилось снять паузу.", "error")
     return redirect(url_for("clients.show", conv_id=conv_id))

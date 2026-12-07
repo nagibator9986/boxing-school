@@ -35,6 +35,23 @@ async def llm() -> FakeLLMClient:
 
 
 @pytest.fixture
+def clock(monkeypatch):
+    """Часы конвейера: ``clock.at(секунды)`` — момент следующего вебхука."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.core import pipeline
+
+    start = datetime.now(tz=timezone.utc)
+
+    class Clock:
+        def at(self, seconds: float) -> None:
+            moment = start + timedelta(seconds=seconds)
+            monkeypatch.setattr(pipeline, "_utcnow", lambda: moment)
+
+    return Clock()
+
+
+@pytest.fixture
 async def deps(kb, state, sessionmaker, settings, llm) -> PipelineDeps:
     kb_loader.swap(kb)
     return PipelineDeps(
@@ -116,17 +133,22 @@ async def test_operator_after_the_client_still_silences_the_bot(deps, llm) -> No
     assert actions(after) == ["silent"]
 
 
-async def test_human_writing_first_silences_the_bot(deps, llm) -> None:
+async def test_human_writing_first_silences_the_bot(deps, llm, clock) -> None:
     """Человек написал из аккаунта первым — бот молчит с этой секунды.
 
     Сначала правило звучало как «любое исходящее до первой реплики клиента —
     автоприветствие». Владелец показал, чем это плохо: он писал клиенту сам, а
     бот продолжал вмешиваться в разговор. Теперь признака два — текст
     автоприветствия и молчание клиента, — и одного «клиент не писал» мало.
+
+    Клиент отвечает человеку не в ту же секунду: ответ в ту же секунду с 07.12
+    означает автоприветствие рекламы (см. тесты ниже), поэтому здесь — через полминуты.
     """
+    clock.at(0)
     entered = await echo(deps, "manual-echo", "Здравствуйте, это школа бокса, пишет Азамат")
     assert [d.reason for d in entered] == ["operator_entered"]
 
+    clock.at(30)
     after = await client_says(deps, llm, "manual-1", "Здравствуйте", answer="Здравствуйте!")
 
     assert actions(after) == ["silent"], "бот заговорил поверх человека"
@@ -227,3 +249,135 @@ async def test_school_name_outside_a_greeting_is_still_a_human(deps, llm) -> Non
     entered = await echo(deps, "brand-echo", "Отправляю расписание Ainazarov Top Team на неделю")
 
     assert [d.reason for d in entered] == ["operator_entered"]
+
+
+# --------------------------------------------------------------------------- #
+# Приветствие, которого нет в списке CRM, — по времени (07.12.2026)
+# --------------------------------------------------------------------------- #
+#: Приветствие рекламы, которого нет ни в списке CRM, ни с названием школы.
+UNKNOWN_GREETING = "Добрый день! 👋 Спасибо за интерес к нашим тренировкам. Чем можем помочь?"
+
+
+
+
+async def test_unrecognised_ad_greeting_with_the_client_in_the_same_second_lets_the_bot_answer(
+    deps, llm, clock
+) -> None:
+    """С 04.12 бот молчал в каждой новой заявке с рекламы: приветствие сменилось.
+
+    Приветствие и первое сообщение клиента WhatsApp присылает разом — человек так
+    быстро не пишет. Эхо само по себе ещё похоже на человека, но сообщение клиента
+    в ту же секунду выдаёт автоматику: бот снимает паузу и отвечает.
+    """
+    clock.at(0)
+    first = await echo(deps, "unk-echo", UNKNOWN_GREETING)
+    assert [d.reason for d in first] == ["operator_entered"]
+
+    clock.at(1)
+    answer = await client_says(
+        deps, llm, "unk-1", "Здравствуйте! Хочу на бесплатное пробное",
+        answer="Здравствуйте! Сколько лет ребёнку?",
+    )
+    assert actions(answer) == ["reply"], "бот промолчал в новой заявке с рекламы"
+
+    clock.at(60)
+    more = await client_says(deps, llm, "unk-2", "8 лет", answer="Подходит.")
+    assert actions(more) == ["reply"]
+
+
+async def test_client_answering_the_human_a_minute_later_keeps_the_bot_silent(deps, llm, clock) -> None:
+    """Человек написал первым, клиент ответил через минуту — разговор ведёт человек."""
+    clock.at(0)
+    await echo(deps, "late-echo", "Здравствуйте, это школа бокса, пишет администратор")
+
+    clock.at(60)
+    after = await client_says(deps, llm, "late-1", "Здравствуйте")
+
+    assert actions(after) == ["silent"]
+
+
+async def test_window_edge_ten_seconds(deps, llm, clock) -> None:
+    """Граница окна: десять секунд — ещё автоматика, одиннадцать — уже человек."""
+    from app.core import auto_greeting
+
+    assert auto_greeting.WINDOW.total_seconds() == 10
+
+    clock.at(0)
+    await echo(deps, "edge-echo", UNKNOWN_GREETING)
+    clock.at(10)
+    inside = await client_says(deps, llm, "edge-1", "Здравствуйте", answer="Здравствуйте!")
+    assert actions(inside) == ["reply"]
+
+
+async def test_eleven_seconds_is_a_human(deps, llm, clock) -> None:
+    clock.at(0)
+    await echo(deps, "edge2-echo", UNKNOWN_GREETING)
+    clock.at(11)
+    outside = await client_says(deps, llm, "edge2-1", "Здравствуйте")
+    assert actions(outside) == ["silent"]
+
+
+async def test_human_stepping_into_a_live_talk_is_not_taken_for_a_greeting(deps, llm, clock) -> None:
+    """Клиент писал час назад; человек ответил, клиент тут же дописал — бот молчит.
+
+    Быстрый ответ клиента в живом разговоре — обычное дело. Признак автоматики —
+    тишина в диалоге до исходящего, а не одна только скорость.
+    """
+    clock.at(0)
+    await client_says(deps, llm, "live-1", "Сколько стоит абонемент?", answer="Подскажу.")
+
+    clock.at(3600)
+    entered = await echo(deps, "live-echo", "Добрый день, это администратор, сейчас подскажу")
+    assert [d.reason for d in entered] == ["operator_entered"]
+
+    clock.at(3602)
+    after = await client_says(deps, llm, "live-2", "Спасибо, жду")
+    assert actions(after) == ["silent"], "бот заговорил поверх человека"
+
+
+async def test_old_talk_twelve_hours_quiet_counts_as_a_new_start(deps, llm, clock) -> None:
+    """Клиент писал вчера, сегодня снова пришёл с рекламы — приветствие узнаётся."""
+    clock.at(0)
+    await client_says(deps, llm, "old-1", "Здравствуйте", answer="Здравствуйте!")
+
+    clock.at(13 * 3600)
+    await echo(deps, "old-echo", UNKNOWN_GREETING)
+    clock.at(13 * 3600 + 1)
+    answer = await client_says(deps, llm, "old-2", "Хочу на пробное", answer="Запишем.")
+
+    assert actions(answer) == ["reply"]
+
+
+async def test_eleven_hours_quiet_is_still_a_live_talk(deps, llm, clock) -> None:
+    """Граница тишины: 11 часов — разговор ещё живой, исходящее значит человека."""
+    clock.at(0)
+    await client_says(deps, llm, "q11-1", "Здравствуйте", answer="Здравствуйте!")
+
+    clock.at(11 * 3600)
+    await echo(deps, "q11-echo", UNKNOWN_GREETING)
+    clock.at(11 * 3600 + 1)
+    after = await client_says(deps, llm, "q11-2", "Хочу на пробное")
+
+    assert actions(after) == ["silent"]
+
+
+async def test_manual_pause_from_crm_is_never_lifted_by_timing(deps, llm, clock, sessionmaker) -> None:
+    """Пауза, поставленная вручную в CRM, остаётся, даже если тайминг похож на приветствие."""
+    import sqlalchemy as sa
+
+    from app.storage.models import EscalationState
+
+    clock.at(0)
+    await echo(deps, "man-echo", UNKNOWN_GREETING)
+    async with sessionmaker() as session:
+        changed = await session.execute(
+            sa.update(EscalationState)
+            .where(EscalationState.pause_reason == "operator_reply")
+            .values(pause_reason="manual")
+        )
+        assert changed.rowcount == 1
+        await session.commit()
+
+    clock.at(1)
+    after = await client_says(deps, llm, "man-1", "Здравствуйте")
+    assert actions(after) == ["silent"]

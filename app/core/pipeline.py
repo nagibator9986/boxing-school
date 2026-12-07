@@ -101,6 +101,7 @@ from app.types import (
     ChannelKind,
     ConversationState,
     DecisionAction,
+    Direction,
     EscalationReason,
     GuardFlag,
     InboundMessage,
@@ -114,6 +115,7 @@ from app.types import (
     LLMResponse,
     LLMUsage,
     ManagerCard,
+    MessageStatus,
     MsgType,
     OutboundKind,
     OutboundMessage,
@@ -134,6 +136,7 @@ if TYPE_CHECKING:  # pragma: no cover - только аннотации, ран�
 
 __all__ = [
     "PipelineDeps",
+    "answer_after_resume",
     "build_tool_executor",
     "build_tool_services",
     "process_inbound",
@@ -809,6 +812,9 @@ async def _process_message(deps: PipelineDeps, inbound: InboundMessage) -> Pipel
             # Клиент задал новый вопрос, а администратор в диалог ещё не входил:
             # молчать в ответ незачем — карточка ему уже ушла.
             _log.info("escalation_pause_lifted", conv_key=conv.conv_key)
+            paused = False
+        if paused and await _greeting_paused_the_bot(deps, db, conv, inbound):
+            # Пауза — от автоприветствия рекламы, которое бот не узнал по тексту.
             paused = False
         if paused:
             # На паузе бот молчит, но диалог продолжает жить: реплика клиента
@@ -4204,6 +4210,122 @@ async def _campaign_manual_start(
     reason = "campaign_manual_start" if start.note else "campaign_manual_more"
     _log.info(reason, conv_key=conv.conv_key)
     return reason
+
+
+async def answer_after_resume(
+    deps: PipelineDeps, conv_id: UUID, *, resumed_at: datetime
+) -> PipelineDecision | None:
+    """Бота вернули в диалог, а сообщения клиента висят без ответа — ответить сейчас.
+
+    07.12.2026: «Вернуть бота» только снимала паузу, и клиент, который больше не
+    написал, оставался без ответа навсегда (подробно — :mod:`app.core.resume_answer`).
+    Один ответ на один возврат: отметка ставится до хода, чтобы сбой модели не
+    превращался в повтор каждые полминуты. ``None`` — отвечать нечего или ход занят.
+    """
+    from app.core import resume_answer
+
+    async with deps.sessionmaker() as db:
+        conv = await repo_conversation.get_by_id(db, conv_id)
+    if conv is None:
+        return None
+    settings = deps.settings
+    async with debounce.conversation_lock(
+        deps.state,
+        conv.conv_key,
+        ttl_s=settings.conv_lock_ttl_seconds,
+        wait_s=settings.conv_lock_wait_seconds,
+    ) as acquired:
+        if not acquired:
+            return None
+        now = _utcnow()
+        async with deps.sessionmaker() as db:
+            conv = await repo_conversation.get_by_id(db, conv_id)
+            if conv is None or await pause.is_paused(deps.state, db, conv.id, conv.conv_key, now):
+                await db.commit()
+                return None
+            pending = await resume_answer.pending_for(db, conv, resumed_at=resumed_at, now=now)
+            if pending is None:
+                await db.commit()
+                return None
+            mark = f"resume_answer:{conv.id.hex}:{resumed_at.isoformat()}"
+            if not await deps.state.set_if_absent(mark, "1", int(resume_answer.FRESH.total_seconds()) * 2):
+                await db.commit()
+                return None
+            await resume_answer.drop_paused_turns(db, conv.id, since=pending.first_at)
+            if now - pending.last_at >= resume_answer.LATE:
+                await conv_session.save_turn(
+                    db,
+                    conv,
+                    [{"role": "user", "parts": [{"text": resume_answer.late_note(
+                        pending.last_at, tz_name=settings.timezone
+                    )}]}],
+                )
+            await db.commit()
+            inbound = InboundMessage(
+                message_id=pending.last_message_id or f"resume:{conv.id.hex}",
+                channel_id=conv.channel_id,
+                channel=ChannelKind(conv.chat_type),
+                chat_type_raw=conv.chat_type,
+                chat_id=conv.chat_id,
+                conv_key=conv.conv_key,
+                direction=Direction.IN,
+                author=Author.CLIENT,
+                msg_type=MsgType.TEXT,
+                text=debounce.join_messages(pending.texts),
+                status=MessageStatus.INBOUND,
+                contact_name=conv.contact_name,
+                contact_phone=conv.phone_e164,
+                channel_dt=pending.last_at,
+                received_at=pending.last_at,
+            )
+        text = inbound.text or ""
+        try:
+            decision = await _run_turn(
+                deps,
+                inbound,
+                text=text,
+                conv_id=conv.id,
+                correlation_id=uuid4().hex,
+                first_touch=pending.first_touch,
+            )
+        except Exception as exc:  # noqa: BLE001 - как на обычном пути: заглушка и тревога
+            _log.exception("resume_answer_failed", error=type(exc).__name__)
+            decision = await _fail_safe(deps, inbound, exc)
+    _log.info(
+        "resume_answered",
+        conv_key=conv.conv_key,
+        waited_min=int((now - pending.last_at).total_seconds() // 60),
+        messages=len(pending.texts),
+        action=decision.action.value,
+    )
+    return decision
+
+
+async def _greeting_paused_the_bot(
+    deps: PipelineDeps, db: AsyncSession, conv: Conversation, inbound: InboundMessage
+) -> bool:
+    """Паузу «ответил человек» поставило автоприветствие, не узнанное по тексту? Снимает.
+
+    07.12.2026: приветствие рекламы сменилось, и бот молчал в каждой новой заявке с
+    рекламы (подробно — :mod:`app.core.auto_greeting`). Снимается только пауза
+    ``operator_reply``: пауза из CRM, просьба клиента позвать человека и передача
+    вопроса администратору остаются. Любой сбой проверки — пауза остаётся, как прежде.
+    """
+    try:
+        from app.core.auto_greeting import greeting_before_client
+        from app.storage.models import EscalationState
+
+        row = await db.get(EscalationState, conv.id)
+        if row is None or (row.pause_reason or "") != PauseReason.OPERATOR_REPLY.value:
+            return False
+        if not await greeting_before_client(db, conv.id, client_at=inbound.received_at):
+            return False
+    except Exception as exc:  # noqa: BLE001 - проверка не имеет права ломать приём сообщений
+        _log.warning("auto_greeting_check_failed", error=type(exc).__name__)
+        return False
+    await pause.resume(deps.state, db, conv.id, conv.conv_key, by="auto_greeting")
+    _log.info("auto_greeting_by_timing", conv_key=conv.conv_key)
+    return True
 
 
 def _is_chat_opener(inbound: InboundMessage, kb: KBSnapshot | None) -> bool:

@@ -607,6 +607,59 @@ class BotData:
             "SELECT status, COUNT(*) FROM lead GROUP BY status ORDER BY COUNT(*) DESC"
         )]
 
+    def waiting_since(self, conv_id: str) -> datetime | None:
+        """С какого момента клиент ждёт ответа. ``None`` — не ждёт или ждёт дольше недели.
+
+        Те же правила, что у бота, который отвечает после «Вернуть бота»
+        (:mod:`app.core.resume_answer`): ответом считается сообщение человека с номера и
+        любая строка очереди отправки в чат клиента, кроме недоставленных. Карточка не
+        имеет права обещать ответ, которого бот не даст.
+        """
+        from app.core.resume_answer import MAX_AGE
+
+        if not self.exists:
+            return None
+        chat = self._query("SELECT chat_id FROM conversation WHERE id = ?", (conv_id,))
+        if not chat:
+            return None
+        chat_id = str(chat[0]["chat_id"] or "")
+        rows = self._query(
+            """
+            SELECT author, msg_type, text_raw, created_at
+              FROM message
+             WHERE conversation_id = ? AND gemini_content IS NULL AND author IN ('client', 'operator')
+             ORDER BY created_at
+            """,
+            (conv_id,),
+        )
+        answers = [_parse_ts(row["created_at"]) for row in rows if row["author"] == "operator"]
+        for row in self._query(
+            "SELECT payload, state, created_at FROM outbox_message WHERE conversation_id = ?", (conv_id,)
+        ):
+            if str(row["state"] or "") in ("failed", "skipped"):
+                continue
+            raw = row["payload"]
+            try:
+                payload = json.loads(raw) if isinstance(raw, (str, bytes)) else dict(raw or {})
+            except (ValueError, TypeError):
+                continue
+            if str(payload.get("chat_id") or "") == chat_id:
+                answers.append(_parse_ts(row["created_at"]))
+        answered = max((at for at in answers if at is not None), default=None)
+        waiting = [
+            (at, row)
+            for row in rows
+            if row["author"] == "client"
+            and (at := _parse_ts(row["created_at"])) is not None
+            and (answered is None or at > answered)
+        ]
+        texts = [at for at, row in waiting if row["msg_type"] == "text" and str(row["text_raw"] or "").strip()]
+        if not texts:
+            return None
+        if datetime.now(tz=_UTC) - waiting[-1][0] > MAX_AGE:
+            return None
+        return waiting[0][0]
+
     # -------------------------------------------------------------- операции
     def resume_bot(self, conv_id: str, conv_key: str) -> bool:
         """Возвращает бота в диалог: снимает паузу в обоих хранилищах.
@@ -623,12 +676,22 @@ class BotData:
                 # Вернуть бота — тоже действие человека в диалоге: вопрос, переданный
                 # администратору, он видел и решил. Без отметки бот считал передачу
                 # открытой и писал «Администратор уже в курсе» (диалог 15.10.2026).
-                conn.execute(
+                changed = conn.execute(
                     "UPDATE escalation_state SET paused = 0, paused_until = NULL,"
                     " pause_reason = NULL, resumed_at = ?, operator_last_seen_at = ?"
                     " WHERE conversation_id = ?",
                     (now, now, conv_id),
-                )
+                ).rowcount
+                if not changed:
+                    # Бот в этом диалоге на паузе не бывал, а клиент ждёт ответа
+                    # (кнопка «Ответить клиенту ботом»): возврату нужна строка, по
+                    # которой бот найдёт этот диалог и ответит (``tasks_resume``).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO escalation_state (conversation_id, paused,"
+                        " escalation_count, resume_policy, resumed_at, operator_last_seen_at)"
+                        " VALUES (?, 0, 0, 'timeout', ?, ?)",
+                        (conv_id, now, now),
+                    )
                 # Тот же путь, которым снимает паузу сам бот: строка и состояние
                 # диалога. Иначе напоминания остались бы выключенными навсегда.
                 # Возвращаются оба нерабочих состояния — и «отвечает человек», и

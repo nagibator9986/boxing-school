@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
@@ -1094,3 +1095,129 @@ def test_operator_reply_pause_zero_means_until_resumed(sandbox: CrmConfig) -> No
             "SELECT paused_until IS NOT NULL, resume_policy FROM escalation_state WHERE conversation_id='c1'"
         ).fetchone()
     assert row == (1, "timeout"), "пауза на срок снова снимается сама"
+
+
+# --------------------------------------------------------------------------- #
+# Клиент ждёт ответа: «Вернуть бота» отвечает на висящее (07.12.2026)
+# --------------------------------------------------------------------------- #
+def _waiting_message(sandbox: CrmConfig, *, ago: timedelta, text: str = "Хочу на пробное") -> None:
+    """Свежее сообщение клиента c1 без ответа (старые строки песочницы — август)."""
+    import sqlite3
+
+    moment = (datetime.now(tz=timezone.utc) - ago).strftime("%Y-%m-%d %H:%M:%S.%f")
+    with sqlite3.connect(sandbox.bot_db) as conn:
+        conn.execute(
+            "INSERT INTO message (id, conversation_id, direction, author, msg_type, text_raw, status,"
+            " created_at) VALUES ('m-wait', 'c1', 'in', 'client', 'text', ?, 'inbound', ?)",
+            (text, moment),
+        )
+
+
+def _outbox_to(sandbox: CrmConfig, *, chat_id: str, state: str = "sent") -> None:
+    import sqlite3
+
+    moment = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
+    payload = json.dumps({"kind": "bot_reply", "chat_id": chat_id, "text": "Ответ"})
+    with sqlite3.connect(sandbox.bot_db) as conn:
+        conn.execute(
+            "INSERT INTO outbox_message (id, conversation_id, crm_message_id, payload, state, attempts,"
+            " created_at, updated_at) VALUES ('o-new', 'c1', 'o-new', ?, ?, 1, ?, ?)",
+            (payload, state, moment, moment),
+        )
+
+
+def test_waiting_client_is_seen_with_the_bots_rules(sandbox: CrmConfig) -> None:
+    from crm.botdb import BotData
+
+    bot = BotData(sandbox.bot_db, tz=sandbox.timezone)
+    assert bot.waiting_since("c1") is None, "августовское сообщение старше недели"
+
+    _waiting_message(sandbox, ago=timedelta(hours=2))
+    assert bot.waiting_since("c1") is not None
+
+    _outbox_to(sandbox, chat_id="77000000999")
+    assert bot.waiting_since("c1") is not None, "карточка администратору — не ответ клиенту"
+
+
+def test_a_reply_to_the_client_ends_the_wait(sandbox: CrmConfig) -> None:
+    from crm.botdb import BotData
+
+    _waiting_message(sandbox, ago=timedelta(hours=2))
+    _outbox_to(sandbox, chat_id="7700")
+
+    assert BotData(sandbox.bot_db, tz=sandbox.timezone).waiting_since("c1") is None
+
+
+def test_an_undelivered_reply_does_not_end_the_wait(sandbox: CrmConfig) -> None:
+    from crm.botdb import BotData
+
+    _waiting_message(sandbox, ago=timedelta(hours=2))
+    _outbox_to(sandbox, chat_id="7700", state="failed")
+
+    assert BotData(sandbox.bot_db, tz=sandbox.timezone).waiting_since("c1") is not None
+
+
+def test_week_old_wait_is_not_promised(sandbox: CrmConfig) -> None:
+    from crm.botdb import BotData
+
+    _waiting_message(sandbox, ago=timedelta(days=8))
+
+    assert BotData(sandbox.bot_db, tz=sandbox.timezone).waiting_since("c1") is None
+
+
+def test_card_offers_the_bot_to_answer_a_waiting_client(client: Any, sandbox: CrmConfig) -> None:
+    """Бот не на паузе, а клиенту не ответили (заявка 05.12) — кнопка «Ответить клиенту ботом»."""
+    _waiting_message(sandbox, ago=timedelta(hours=2))
+
+    page = client.get("/clients/c1").get_data(as_text=True)
+
+    assert "Ответить клиенту ботом" in page
+    assert "ему никто не ответил" in page
+
+
+def test_card_without_a_wait_has_no_answer_button(client: Any) -> None:
+    page = client.get("/clients/c1").get_data(as_text=True)
+
+    assert "Ответить клиенту ботом" not in page
+
+
+def test_paused_card_says_the_bot_will_answer_on_return(client: Any, sandbox: CrmConfig) -> None:
+    client.post("/clients/c1/pause", data={"minutes": "30"})
+    _waiting_message(sandbox, ago=timedelta(hours=2))
+
+    page = client.get("/clients/c1").get_data(as_text=True)
+
+    assert "Вернуть бота в диалог" in page
+    assert "он сразу ответит на это сообщение" in page
+
+
+def test_return_with_a_waiting_client_promises_an_answer(client: Any, sandbox: CrmConfig) -> None:
+    _waiting_message(sandbox, ago=timedelta(hours=2))
+
+    page = client.post("/clients/c1/resume", follow_redirects=True).get_data(as_text=True)
+
+    assert "ответит на сообщение клиента" in page
+
+
+def test_return_without_a_wait_says_the_usual(client: Any) -> None:
+    page = client.post("/clients/c1/resume", follow_redirects=True).get_data(as_text=True)
+
+    assert "Бот снова отвечает в этом диалоге." in page
+
+
+def test_return_creates_the_row_the_bot_looks_for(client: Any, sandbox: CrmConfig) -> None:
+    """Диалог без паузы в истории: возврату нужна строка, по которой бот найдёт его."""
+    import sqlite3
+
+    with sqlite3.connect(sandbox.bot_db) as conn:
+        conn.execute("DELETE FROM escalation_state WHERE conversation_id='c1'")
+    _waiting_message(sandbox, ago=timedelta(hours=2))
+
+    client.post("/clients/c1/resume")
+
+    with sqlite3.connect(sandbox.bot_db) as conn:
+        row = conn.execute(
+            "SELECT paused, resumed_at, operator_last_seen_at FROM escalation_state WHERE conversation_id='c1'"
+        ).fetchone()
+    assert row is not None and row[0] == 0
+    assert row[1] is not None and row[1] == row[2], "бот узнаёт возврат человеком по равенству отметок"

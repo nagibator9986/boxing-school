@@ -35,8 +35,16 @@
       </form>
       {% if client.paused %}
         <p class="mini">Бот молчит{% if client.paused_until %} до {{ client.paused_until | dt }}{% endif %}. Клиенту отвечает человек.</p>
+        {% if waiting %}
+          <p class="mini warn-text">Клиент ждёт ответа с {{ waiting | dt }}. Верните бота — он сразу ответит на это сообщение.</p>
+        {% endif %}
         <form method="post" action="{{ url_for('clients.resume', conv_id=client.id) }}">
           <button class="btn primary" type="submit">Вернуть бота в диалог</button>
+        </form>
+      {% elif waiting %}
+        <p class="mini warn-text">Клиент ждёт ответа с {{ waiting | dt }} — ему никто не ответил.</p>
+        <form method="post" action="{{ url_for('clients.resume', conv_id=client.id) }}">
+          <button class="btn primary" type="submit">Ответить клиенту ботом</button>
         </form>
       {% else %}
         <p class="mini">Бот отвечает сам. Поставьте паузу, если берёте диалог на себя, — иначе он ответит одновременно с вами.</p>

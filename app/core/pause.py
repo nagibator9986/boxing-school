@@ -190,9 +190,10 @@ async def resume(
     conv_id: UUID,
     conv_key: str,
     *,
-    by: Literal["timeout", "operator_command", "admin", "client_wrote_again"],
+    by: Literal["timeout", "operator_command", "admin", "client_wrote_again", "auto_greeting"],
 ) -> None:
-    """Снимает паузу: таймаут, команда оператора, админка или новый вопрос клиента.
+    """Снимает паузу: таймаут, команда оператора, админка, новый вопрос клиента или
+    автоприветствие WhatsApp, узнанное по времени (:mod:`app.core.auto_greeting`).
 
     Последний случай — только для паузы, которую бот поставил себе сам, передавая
     вопрос администратору (см. :func:`escalation_pause_lifted`). Паузу, которую
