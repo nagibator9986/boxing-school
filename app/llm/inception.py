@@ -293,6 +293,7 @@ class InceptionClient:
     async def warmup(self) -> None:
         """Сети не трогаем: ключ проверит первый же ход, а запуск сервиса не зависит от Inception."""
         self._client()
+        log.info("llm_warmed_up", provider="inception", model=self._settings.inception_model)
 
     async def aclose(self) -> None:
         if self._http is not None:

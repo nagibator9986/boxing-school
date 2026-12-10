@@ -573,3 +573,24 @@ async def test_content_filter_every_time_is_a_blocked_answer_not_an_outage() -> 
     response = await client(fake).generate(request(), Executor())
 
     assert response.blocked and response.text is None
+
+
+async def test_startup_log_names_who_answers(monkeypatch) -> None:
+    """Журнал запуска называет основного и запасного: «прогрет Gemini» сбивал с толку."""
+    from app.llm import failover
+
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    class Log:
+        def info(self, event: str, **fields: Any) -> None:
+            events.append((event, fields))
+
+        warning = info
+
+    monkeypatch.setattr(failover, "log", Log())
+    built = build_client(settings(gemini_api_key="g-key", llm_fallback_provider="auto"))
+
+    await built.warmup()
+
+    assert ("llm_providers", {"primary": "inception", "secondary": "gemini"}) in events
+    await built.aclose()

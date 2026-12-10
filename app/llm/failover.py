@@ -83,6 +83,8 @@ class FailoverLLMClient:
                 raise exc from inner
 
     async def warmup(self) -> None:
+        # Одной строкой в журнале запуска: кто отвечает клиентам и кто подхватит.
+        log.info("llm_providers", primary=self._names[0], secondary=self._names[1])
         await self.primary.warmup()
         try:
             await self.secondary.warmup()
