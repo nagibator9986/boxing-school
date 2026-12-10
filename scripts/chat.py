@@ -58,6 +58,8 @@ def _read_dotenv(path: Path) -> dict[str, str]:
 
 _DOTENV = _read_dotenv(ROOT / ".env")
 _GEMINI_KEY = os.environ.get("GEMINI_API_KEY") or _DOTENV.get("GEMINI_API_KEY", "")
+_INCEPTION_KEY = os.environ.get("INCEPTION_API_KEY") or _DOTENV.get("INCEPTION_API_KEY", "")
+_PROVIDER = os.environ.get("LLM_PROVIDER") or _DOTENV.get("LLM_PROVIDER", "") or "gemini"
 _DB_PATH = Path(tempfile.mkdtemp(prefix="ainazarov-chat-")) / "chat.db"
 
 # Окружение выставляется ДО импорта app.config: Settings читает его при создании.
@@ -68,6 +70,8 @@ os.environ.update(
     REDIS_URL="",
     INLINE_WORKER="false",
     GEMINI_API_KEY=_GEMINI_KEY,
+    INCEPTION_API_KEY=_INCEPTION_KEY,
+    LLM_PROVIDER=_PROVIDER,
     WAZZUP_API_KEY="chat-local",
     WAZZUP_WEBHOOK_SECRET="chat-secret-chat-secret-123456",
     LOG_LEVEL=os.environ.get("CHAT_LOG_LEVEL", "ERROR"),
@@ -80,7 +84,7 @@ os.environ.update(
 from app.config import get_settings  # noqa: E402
 from app.core.pipeline import PipelineDeps, process_inbound  # noqa: E402
 from app.kb import loader as kb_loader  # noqa: E402
-from app.llm.client import FakeLLMClient, FakeTurn, GeminiClient  # noqa: E402
+from app.llm.client import FakeLLMClient, FakeTurn, build_client  # noqa: E402
 from app.storage import db as storage_db  # noqa: E402
 from app.storage.models import Base  # noqa: E402
 from app.storage.state import build_state_store  # noqa: E402
@@ -279,14 +283,14 @@ async def main() -> int:
     parser.add_argument("--verbose", action="store_true", help="печатать данные инструментов")
     args = parser.parse_args()
 
-    live = bool(_GEMINI_KEY)
+    live = bool(_GEMINI_KEY or _INCEPTION_KEY)
     settings = get_settings()
     if live:
-        llm: Any = GeminiClient(api_key=_GEMINI_KEY, settings=settings)
-        mode = (
-            f"{GREEN}живой Gemini{OFF} "
-            f"({settings.gemini_model_primary}, запасная {settings.gemini_model_fallback})"
+        llm: Any = build_client(settings)
+        model = (
+            settings.inception_model if settings.llm_provider == "inception" else settings.gemini_model_primary
         )
+        mode = f"{GREEN}живая модель{OFF} ({settings.llm_provider}: {model})"
     else:
         llm = FakeLLMClient(offline_script())
         mode = f"{YELLOW}офлайн, заглушка вместо модели{OFF} — задайте GEMINI_API_KEY для живого прогона"

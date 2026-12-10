@@ -382,6 +382,7 @@ def _load_secret_values() -> None:
         settings.wazzup_api_key,
         settings.wazzup_webhook_secret,
         settings.gemini_api_key,
+        settings.inception_api_key,
         settings.media_token_secret,
         settings.admin_token or "",
     )

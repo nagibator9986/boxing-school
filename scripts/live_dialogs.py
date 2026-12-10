@@ -16,13 +16,18 @@
 идёт через настоящий ключ Gemini из ``.env``.
 """
 import asyncio, pathlib, sys, uuid
-KEY = [l.split("=",1)[1].strip() for l in pathlib.Path(".env").read_text().splitlines()
-       if l.startswith("GEMINI_API_KEY=")][0]
+# Ключи и выбор провайдера — из окружения или .env (LLM_PROVIDER, GEMINI_API_KEY,
+# INCEPTION_API_KEY); клиент собирается так же, как у боевого бота.
+import os
+for _line in (pathlib.Path(".env").read_text().splitlines() if pathlib.Path(".env").exists() else []):
+    _k, _, _v = _line.partition("=")
+    if _k.strip() in ("LLM_PROVIDER", "GEMINI_API_KEY", "INCEPTION_API_KEY") and _v.strip():
+        os.environ.setdefault(_k.strip(), _v.strip())
 from app.config import get_settings
 from app.core.pipeline import PipelineDeps, process_inbound
 from app.channels.wazzup_schemas import SendMessageResponse
 from app.kb import loader as kb_loader
-from app.llm.client import GeminiClient
+from app.llm.client import build_client
 from app.storage import db as storage_db
 from app.storage.models import Base
 from app.types import ChannelKind
@@ -211,7 +216,7 @@ async def run(title, channel, steps, chat, lines):
         await conn.run_sync(Base.metadata.create_all)
     sessionmaker = storage_db.build_sessionmaker(engine)
     deps = PipelineDeps(sessionmaker=sessionmaker, state=MemoryStateStore(),
-        llm=GeminiClient(api_key=KEY, settings=settings), kb=kb_loader.get_snapshot,
+        llm=build_client(settings), kb=kb_loader.get_snapshot,
         queue=RecordingQueue(), settings=settings)
     wazzup = CapturingWazzup()
     ctx = {"deps": deps, "wazzup": wazzup}

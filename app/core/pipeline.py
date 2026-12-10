@@ -1307,10 +1307,14 @@ async def _run_turn(
                 # Карточка тревоги обрезает текст (``MAX_QUESTION_CHARS``): главное — в
                 # начале. Прежний длинный текст терялся на «бот отвечает…», и адрес
                 # пополнения до владельца не доходил.
+                from app.llm import provider as llm_provider
+
                 work = handoff.client_phone(_owner_settings(deps))
+                llm_info = llm_provider.active(deps.settings)
                 await _alert(
                     deps,
-                    "Кончились лимиты или оплаченные кредиты Gemini. Пополнить: ai.studio → Billing. "
+                    f"Кончились лимиты или оплаченные кредиты {llm_info.title} (или ключ не принят). "
+                    f"Пополнить: {llm_info.billing}. "
                     + (
                         f"Пока — клиентам даю номер {work}, карточки туда."
                         if work

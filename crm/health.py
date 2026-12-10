@@ -44,7 +44,7 @@ def collect_issues(bot, settings) -> list[Issue]:
     """Список неисправностей, самые тяжёлые первыми. Пустой список — всё в порядке."""
     issues: list[Issue] = []
     issues.extend(_config_issues(settings))
-    issues.extend(_model_issues(bot))
+    issues.extend(_model_issues(bot, settings))
     issues.extend(_delivery_issues(bot))
     issues.extend(_forgotten_dialogs(bot))
     return sorted(issues, key=lambda item: 0 if item.is_error else 1)
@@ -54,14 +54,17 @@ def _config_issues(settings) -> list[Issue]:
     """Проверки по настройкам: без них бот не сможет часть своей работы."""
     found: list[Issue] = []
 
-    if not (settings.gemini_api_key or "").strip():
+    from app.llm import provider
+
+    model = provider.active(settings)
+    if not provider.api_key(settings, model.key) and provider.fallback(settings) is None:
         found.append(
             Issue(
                 "error",
-                "Не задан ключ Gemini",
+                f"Не задан ключ {model.title}",
                 "Бот не сможет отвечать своими словами: на каждый вопрос уйдёт "
                 "карточка из базы знаний и приглашение администратора. "
-                "Переменная GEMINI_API_KEY.",
+                f"Переменная {model.env_key}.",
             )
         )
 
@@ -104,7 +107,7 @@ _ERROR_TEXTS: Final[dict[str, str]] = {
 }
 
 
-def _model_issues(bot) -> list[Issue]:
+def _model_issues(bot, settings=None) -> list[Issue]:
     """Ключ может быть задан и при этом не работать.
 
     Ровно это и случилось: ключ на месте, кредиты кончились, и сутки каждый
@@ -122,6 +125,15 @@ def _model_issues(bot) -> list[Issue]:
 
     code = str(health.get("last_error") or "").split(":", 1)[0].strip()
     reason = _ERROR_TEXTS.get(code, f"код отказа: {code or 'неизвестен'}")
+    if code == "llm_quota" and settings is not None:
+        # Где платить — у того провайдера, что отвечает сейчас (Gemini или Mercury).
+        from app.llm import provider
+
+        model = provider.active(settings)
+        reason = (
+            f"у {model.title} кончились оплаченные кредиты, квота или ключ не принят. "
+            f"Пополнить: {model.billing}"
+        )
     return [
         Issue(
             "error",

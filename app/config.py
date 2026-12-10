@@ -136,6 +136,31 @@ class Settings(BaseSettings):
                 out.append(int(chunk))
         return tuple(out)
 
+    # --- Модель: кто отвечает ----------------------------------------------
+    #: Владелец 10.12.2026: «кончились деньги на Gemini — переключи на Mercury 3».
+    #: ``gemini`` — Google Gemini, ``inception`` — Mercury от Inception Labs
+    #: (OpenAI-совместимый API). Переключение — переменной, без выпуска.
+    llm_provider: Literal["gemini", "inception"] = "gemini"
+    #: Кому отдать ход, если основной провайдер отказал до первого вызова инструмента
+    #: (кончились деньги, ключ не принят, сервис недоступен): ``auto`` — второму, если
+    #: у него есть ключ; ``none`` — никому, сразу честная заглушка и рабочий номер.
+    llm_fallback_provider: Literal["auto", "none", "gemini", "inception"] = "auto"
+
+    # --- Mercury (Inception Labs) --------------------------------------------
+    inception_api_key: str = ""
+    inception_base_url: str = "https://api.inceptionlabs.ai/v1"
+    inception_model: str = "mercury-3"
+    #: Запасная модель того же провайдера; пусто — без неё.
+    inception_model_fallback: str = ""
+    #: ``reasoning_effort`` Mercury: ``instant`` — без рассуждения, ``low`` — коротко.
+    #: Рассуждение входит в выходные токены, поэтому потолок выше, чем у Gemini.
+    inception_reasoning_effort: Literal["instant", "low", "medium", "high"] = "low"
+    inception_timeout_ms: int = 30000
+    inception_max_output_tokens: int = 4096
+    #: Цена Mercury 3 за 1M токенов, USD (без стартовой скидки — оценка с запасом).
+    inception_price_in_per_mtok: float = 0.20
+    inception_price_out_per_mtok: float = 0.70
+
     # --- Gemini -------------------------------------------------------------
     gemini_api_key: str = ""
     gemini_model_primary: str = "gemini-3.5-flash-lite"
@@ -379,7 +404,9 @@ class Settings(BaseSettings):
             blockers.append("WAZZUP_API_KEY пуст")
         if len(self.wazzup_webhook_secret) < 24:
             blockers.append("WAZZUP_WEBHOOK_SECRET короче 24 символов")
-        if not self.gemini_api_key:
+        if self.llm_provider == "inception" and not self.inception_api_key:
+            blockers.append("INCEPTION_API_KEY пуст, а LLM_PROVIDER=inception")
+        if self.llm_provider == "gemini" and not self.gemini_api_key:
             blockers.append("GEMINI_API_KEY пуст")
         if not self.public_base_url.startswith("https://"):
             blockers.append("PUBLIC_BASE_URL обязан быть https")

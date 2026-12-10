@@ -52,6 +52,9 @@ def _read_dotenv(path: Path) -> dict[str, str]:
 _DOTENV = _read_dotenv(ROOT / ".env")
 _TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN") or _DOTENV.get("TELEGRAM_BOT_TOKEN", "")
 _GEMINI = os.environ.get("GEMINI_API_KEY") or _DOTENV.get("GEMINI_API_KEY", "")
+#: Ключ Mercury (Inception) и выбор провайдера — как у основного бота (:mod:`app.llm.provider`).
+_INCEPTION = os.environ.get("INCEPTION_API_KEY") or _DOTENV.get("INCEPTION_API_KEY", "")
+_PROVIDER = os.environ.get("LLM_PROVIDER") or _DOTENV.get("LLM_PROVIDER", "")
 
 if not _TOKEN:
     raise SystemExit("Не задан TELEGRAM_BOT_TOKEN — добавьте его в .env (токен от @BotFather)")
@@ -81,6 +84,10 @@ for key, value in {
 os.environ["TELEGRAM_BOT_TOKEN"] = _TOKEN
 if _GEMINI:
     os.environ["GEMINI_API_KEY"] = _GEMINI
+if _INCEPTION:
+    os.environ["INCEPTION_API_KEY"] = _INCEPTION
+if _PROVIDER:
+    os.environ["LLM_PROVIDER"] = _PROVIDER
 
 from app.admin.admin_store import AdminStore  # noqa: E402
 from app.admin.runtime_settings import load_runtime_settings  # noqa: E402
@@ -90,7 +97,7 @@ from app.config import get_settings  # noqa: E402
 from app.core.kb_watch import KBWatcher  # noqa: E402
 from app.core.pipeline import PipelineDeps, process_inbound  # noqa: E402
 from app.kb import loader as kb_loader  # noqa: E402
-from app.llm.client import FakeLLMClient, FakeTurn, GeminiClient  # noqa: E402
+from app.llm.client import FakeLLMClient, FakeTurn, build_client  # noqa: E402
 from app.storage import db as storage_db  # noqa: E402
 from app.storage.models import Base  # noqa: E402
 from app.storage.state import build_state_store  # noqa: E402
@@ -354,11 +361,11 @@ def describe(decisions: list[PipelineDecision]) -> str:
 async def main() -> int:
     """Цикл long polling до Ctrl-C."""
     settings = get_settings()
-    live = bool(_GEMINI)
+    live = bool(_GEMINI or _INCEPTION)
     llm: Any = (
-        GeminiClient(api_key=_GEMINI, settings=settings)
+        build_client(settings)
         if live
-        else FakeLLMClient([FakeTurn.answer("Офлайн-режим: ключ Gemini не задан.")])
+        else FakeLLMClient([FakeTurn.answer("Офлайн-режим: ключ модели не задан.")])
     )
 
     tg = TelegramClient(token=_TOKEN, timeout_s=settings.telegram_poll_timeout_s)

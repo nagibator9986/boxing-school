@@ -842,12 +842,45 @@ class FakeLLMClient(LLMClient):
 # Сборка
 # --------------------------------------------------------------------------- #
 def build_client(settings: Settings | None = None) -> LLMClient:
-    """Клиент по настройкам. Без ключа — :class:`NullLLMClient` (режим «только KB»)."""
+    """Клиент по настройкам: основной провайдер (``LLM_PROVIDER``) и запасной, если есть ключ.
+
+    Нет ключа у основного — отвечает запасной; нет ни одного ключа —
+    :class:`NullLLMClient` (режим «только KB»). См. :mod:`app.llm.provider`.
+    """
+    from app.llm import provider
+
     cfg = settings or get_settings()
-    if not cfg.gemini_api_key:
-        log.warning("llm_disabled_no_api_key")
-        return NullLLMClient()
-    return GeminiClient(api_key=cfg.gemini_api_key, settings=cfg)
+    primary_info = provider.active(cfg)
+    backup_info = provider.fallback(cfg)
+    primary = _single_client(cfg, primary_info.key)
+    backup = _single_client(cfg, backup_info.key) if backup_info is not None else None
+    if primary is None:
+        log.warning("llm_primary_without_key", provider=primary_info.key)
+        if backup is None:
+            log.warning("llm_disabled_no_api_key")
+            return NullLLMClient()
+        return backup
+    if backup is None:
+        return primary
+    from app.llm.failover import FailoverLLMClient
+
+    return FailoverLLMClient(
+        primary, backup, primary_name=primary_info.key, secondary_name=backup_info.key  # type: ignore[union-attr]
+    )
+
+
+def _single_client(cfg: Settings, key: str) -> LLMClient | None:
+    """Клиент одного провайдера или ``None``, если ключа нет."""
+    from app.llm import provider
+
+    api_key = provider.api_key(cfg, key)
+    if not api_key:
+        return None
+    if key == "inception":
+        from app.llm.inception import InceptionClient
+
+        return InceptionClient(api_key=api_key, settings=cfg)
+    return GeminiClient(api_key=api_key, settings=cfg)
 
 
 __all__ = [
